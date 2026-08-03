@@ -25,11 +25,17 @@
     on request) to recommend a model for this hardware, display the recommendation(s),
     then run the model scan/config wizard with that recommendation pre-filling
     GPU-offload defaults for any matching model. Never downloads binaries or models.
+.PARAMETER Benchmark
+    Run speed, memory, and context-length benchmarks against models already configured
+    in config.yaml, via llama-swap's running HTTP endpoint. Requires llama-swap to be
+    running. Writes CSV results under <script_root>\benchmark-results\. Never touches
+    binaries or models.
 #>
 param(
     [switch]$Reconfigure,
     [switch]$Scan,
-    [switch]$Recommend
+    [switch]$Recommend,
+    [switch]$Benchmark
 )
 
 Set-StrictMode -Version Latest
@@ -1608,6 +1614,228 @@ function Read-ExistingListenAddr {
     return 'localhost:8080'
 }
 
+# -------------------------------------------------------------------------------
+# Benchmarking (-Benchmark)
+#
+# Modeled on BjornMelin/local-llm-workbench's ollama-benchmarks (speed/memory/
+# context CSV benchmarks), adapted for llama.cpp/llama-swap instead of Ollama:
+#   - Speed/context use the real "timings" block llama.cpp's /completion
+#     endpoint returns (actual predicted-token counts), rather than the
+#     word-count-based estimate the Ollama scripts use.
+#   - Memory samples the llama-swap/llama-server process tree + nvidia-smi
+#     during a single longer generation, since llama.cpp keeps the model
+#     resident rather than spawning per-request like `ollama run`.
+#   - Context here sweeps up to the model's *already-configured* --ctx-size
+#     (read from opencode.json / config.yaml), since unlike Ollama's
+#     --num_ctx, llama.cpp's context size is fixed at server startup and
+#     can't be overridden per-request.
+# -------------------------------------------------------------------------------
+
+function Initialize-BenchmarkPrompts {
+    $dir = Join-Path $ScriptRoot 'benchmark-prompts'
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+
+    $shortQa = Join-Path $dir 'short_qa.txt'
+    if (-not (Test-Path $shortQa)) {
+        Set-Content -Path $shortQa -Encoding UTF8 -Value @(
+            'What is the capital of France?'
+            'Write a one-sentence summary of what a hash table is.'
+            'List three prime numbers greater than 20.'
+        )
+    }
+
+    $creative = Join-Path $dir 'creative.txt'
+    if (-not (Test-Path $creative)) {
+        Set-Content -Path $creative -Encoding UTF8 -Value @(
+            'Write a short poem about a rainy day in a city.'
+            'Describe a robot discovering a garden for the first time.'
+        )
+    }
+
+    return $dir
+}
+
+function Test-BenchmarkServerUp ([string]$BaseUrl) {
+    try {
+        $null = Invoke-RestMethod -Uri "$BaseUrl/health" -TimeoutSec 5 -ErrorAction Stop
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Invoke-CompletionRequest ([string]$BaseUrl, [string]$ModelName, [string]$Prompt, [int]$NPredict = 256) {
+    $body = @{ model = $ModelName; prompt = $Prompt; n_predict = $NPredict; stream = $false } | ConvertTo-Json -Compress
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $resp = Invoke-RestMethod -Uri "$BaseUrl/completion" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 300
+        $sw.Stop()
+        $tokens  = if ($resp.timings -and $resp.timings.predicted_n) { [int]$resp.timings.predicted_n } else { 0 }
+        $seconds = if ($resp.timings -and $resp.timings.predicted_ms) { $resp.timings.predicted_ms / 1000.0 } else { $sw.Elapsed.TotalSeconds }
+        $tps     = if ($seconds -gt 0) { [Math]::Round($tokens / $seconds, 2) } else { 0 }
+        return @{ Success = $true; Tokens = $tokens; Seconds = [Math]::Round($seconds, 3); TokPerSec = $tps; Content = $resp.content }
+    } catch {
+        $sw.Stop()
+        return @{ Success = $false; Tokens = 0; Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 3); TokPerSec = 0; Error = $_.Exception.Message }
+    }
+}
+
+function Invoke-BenchmarkSpeed ([string]$BaseUrl, [string]$ModelName, [string]$ConfigName, [string]$PromptFile, [string]$ResultsDir) {
+    $outFile = Join-Path $ResultsDir "${ConfigName}_speed_results.csv"
+    Set-Content -Path $outFile -Encoding UTF8 -Value 'model,prompt_number,tokens,time_seconds,tokens_per_second'
+
+    $promptNumber = 1
+    foreach ($prompt in (Get-Content $PromptFile)) {
+        if ([string]::IsNullOrWhiteSpace($prompt)) { continue }
+        Write-Do "Speed: prompt $promptNumber ($ModelName)..."
+        $r = Invoke-CompletionRequest -BaseUrl $BaseUrl -ModelName $ModelName -Prompt $prompt -NPredict 256
+        if ($r.Success) {
+            Add-Content -Path $outFile -Value "$ModelName,$promptNumber,$($r.Tokens),$($r.Seconds),$($r.TokPerSec)"
+            Write-Info "  $($r.Tokens) tokens in $($r.Seconds)s -> $($r.TokPerSec) tok/s"
+        } else {
+            Add-Content -Path $outFile -Value "$ModelName,$promptNumber,0,$($r.Seconds),0"
+            Write-Warn "  Request failed: $($r.Error)"
+        }
+        $promptNumber++
+        Start-Sleep -Seconds 2   # cooling period between requests
+    }
+    Write-Ok "Speed benchmark results: $outFile"
+}
+
+function Invoke-BenchmarkMemory ([string]$BaseUrl, [string]$ModelName, [string]$ConfigName, [string]$ResultsDir, [int]$DurationSeconds = 15) {
+    $outFile = Join-Path $ResultsDir "${ConfigName}_memory_results.csv"
+    Set-Content -Path $outFile -Encoding UTF8 -Value 'model,sample_number,cpu_percent,ram_mb,vram_mb'
+
+    $hasNvidiaSmi = [bool](Get-Command nvidia-smi -ErrorAction SilentlyContinue)
+
+    # Kick off a long-ish generation in the background so there is sustained load to sample.
+    $job = Start-Job -ScriptBlock {
+        param($url, $model)
+        $body = @{ model = $model; prompt = 'Write a long, detailed essay about the history of computing.'; n_predict = 512; stream = $false } | ConvertTo-Json -Compress
+        try { Invoke-RestMethod -Uri "$url/completion" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 300 } catch { }
+    } -ArgumentList $BaseUrl, $ModelName
+
+    $sample = 1
+    while ($sample -le $DurationSeconds) {
+        Start-Sleep -Seconds 1
+        $procs = @(Get-Process -Name 'llama-server', 'llama-swap' -ErrorAction SilentlyContinue)
+        $ramMb = if ($procs) { [Math]::Round(($procs | Measure-Object -Property WorkingSet64 -Sum).Sum / 1MB, 1) } else { 0 }
+        $cpuPercent = if ($procs) { [Math]::Round((($procs | Measure-Object -Property CPU -Sum).Sum), 1) } else { 0 }
+
+        $vramMb = 'N/A'
+        if ($hasNvidiaSmi) {
+            try {
+                $line = (nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits) | Select-Object -First 1
+                if ($line) { $vramMb = $line.Trim() }
+            } catch { }
+        }
+
+        Add-Content -Path $outFile -Value "$ModelName,$sample,$cpuPercent,$ramMb,$vramMb"
+        $sample++
+    }
+
+    if ($job.State -eq 'Running') { Wait-Job -Job $job -Timeout 60 | Out-Null }
+    Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+
+    Write-Ok "Memory benchmark results: $outFile"
+    Write-Info '  Note: samples the whole llama-server/llama-swap process tree; if multiple'
+    Write-Info '  models are loaded simultaneously, this is not isolated to just this model.'
+}
+
+function Invoke-BenchmarkContext ([string]$BaseUrl, [string]$ModelName, [string]$ConfigName, [int]$MaxCtx, [string]$ResultsDir) {
+    $outFile = Join-Path $ResultsDir "${ConfigName}_context_results.csv"
+    Set-Content -Path $outFile -Encoding UTF8 -Value 'model,context_size,success,time_seconds'
+
+    if (-not $MaxCtx -or $MaxCtx -le 0) {
+        Write-Warn "No known configured context size for '$ModelName' -- skipping context benchmark."
+        return
+    }
+
+    foreach ($fraction in 0.25, 0.5, 0.75, 1.0) {
+        $ctxSize = [int]($MaxCtx * $fraction)
+        if ($ctxSize -lt 64) { continue }
+        Write-Do "Context: testing ~$ctxSize tokens ($ModelName)..."
+
+        $filler = ('This is a test sentence to fill the context window. ' * [Math]::Max(1, [int]($ctxSize / 8)))
+        $prompt = "$filler`nBased on all the text above, what is 2+2? Answer with just the number."
+
+        $r = Invoke-CompletionRequest -BaseUrl $BaseUrl -ModelName $ModelName -Prompt $prompt -NPredict 16
+        $success = if ($r.Success -and $r.Content -match '4') { 'yes' } else { 'no' }
+
+        Add-Content -Path $outFile -Value "$ModelName,$ctxSize,$success,$($r.Seconds)"
+        Write-Info "  ~$ctxSize tokens: success=$success ($($r.Seconds)s)"
+        Start-Sleep -Seconds 3
+    }
+
+    Write-Ok "Context benchmark results: $outFile"
+}
+
+function Invoke-BenchmarkFlow {
+    Write-Section 'Benchmark (-Benchmark)'
+
+    $saved  = Read-Settings
+    $addr   = if ($saved.ListenHost) { $saved.ListenHost } else { 'localhost' }
+    $port   = if ($saved.ListenPort) { $saved.ListenPort } else { '8080' }
+    $baseUrl = "http://${addr}:${port}"
+
+    $configuredModels = Read-ConfigModels
+    if ($configuredModels.Count -eq 0) {
+        Write-Warn 'No models found in config.yaml. Run -Scan or the full install wizard first.'
+        return
+    }
+
+    Write-Info "Checking llama-swap at $baseUrl ..."
+    if (-not (Test-BenchmarkServerUp -BaseUrl $baseUrl)) {
+        Write-Warn "llama-swap does not appear to be running at $baseUrl."
+        if (-not (Read-Confirm 'Continue anyway? (requests will likely fail)' -Default $false)) {
+            Write-Info 'Aborting benchmark.'
+            return
+        }
+    }
+
+    $names = @($configuredModels.Keys | Sort-Object)
+    Write-Host ''
+    Write-Host '  Models available to benchmark:' -ForegroundColor Cyan
+    for ($i = 0; $i -lt $names.Count; $i++) { Write-Host "    [$($i + 1)] $($names[$i])" -ForegroundColor White }
+    Write-Host "    [A] All models" -ForegroundColor White
+    Write-Host ''
+
+    $choice = (Read-Host '  Selection').Trim()
+    $selected = if ($choice -match '^[Aa]$') {
+        $names
+    } else {
+        $idx = 0
+        if ([int]::TryParse($choice, [ref]$idx) -and $idx -ge 1 -and $idx -le $names.Count) { @($names[$idx - 1]) } else { @() }
+    }
+
+    if ($selected.Count -eq 0) {
+        Write-Info 'Nothing selected. Aborting benchmark.'
+        return
+    }
+
+    $promptsDir  = Initialize-BenchmarkPrompts
+    $shortQaFile = Join-Path $promptsDir 'short_qa.txt'
+    $resultsDir  = Join-Path $ScriptRoot 'benchmark-results'
+    if (-not (Test-Path $resultsDir)) { New-Item -ItemType Directory -Path $resultsDir -Force | Out-Null }
+
+    $opencodeModels = Read-OpencodeModels
+
+    foreach ($modelName in $selected) {
+        Write-Host ''
+        Write-Section "Benchmarking: $modelName"
+        $configName = ($modelName -replace '[^A-Za-z0-9_-]', '_')
+
+        Invoke-BenchmarkSpeed   -BaseUrl $baseUrl -ModelName $modelName -ConfigName $configName -PromptFile $shortQaFile -ResultsDir $resultsDir
+        Invoke-BenchmarkMemory  -BaseUrl $baseUrl -ModelName $modelName -ConfigName $configName -ResultsDir $resultsDir
+
+        $maxCtx = if ($opencodeModels.ContainsKey($modelName)) { $opencodeModels[$modelName].Context } else { 0 }
+        Invoke-BenchmarkContext -BaseUrl $baseUrl -ModelName $modelName -ConfigName $configName -MaxCtx $maxCtx -ResultsDir $resultsDir
+    }
+
+    Write-Host ''
+    Write-Ok "All benchmark results saved under $resultsDir"
+}
+
 function Show-DefaultParams ([hashtable]$Params) {
     Write-Host '  Default parameters (from existing models):' -ForegroundColor Cyan
     Write-Host "    Context window : $($Params.CtxVal)" -ForegroundColor White
@@ -1925,6 +2153,18 @@ function Main {
         Write-RecommendationLog -Recommendation $script:Recommendation -ChosenModelName ($matchedNames -join ', ')
         Write-Section 'Done'
         Write-Ok 'Recommendation and model scan complete.'
+        Write-Host ''
+        Write-Host '  Press Enter to exit...' -NoNewline
+        $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+        return
+    }
+
+    # ---- Benchmark mode -----------------------------------------------------------
+    # Speed/memory/context CSV benchmarks against the running llama-swap endpoint.
+    # Never touches binaries or models.
+    if ($Benchmark) {
+        Invoke-BenchmarkFlow
+        Write-Section 'Done'
         Write-Host ''
         Write-Host '  Press Enter to exit...' -NoNewline
         $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')

@@ -1291,6 +1291,229 @@ function Select-ModelDirectory ([bool]$ForceNew = $false) {
 }
 
 # -------------------------------------------------------------------------------
+# VRAM auto-tuning -- picks per-model --ctx-size / --gpu-layers from actual GGUF
+# metadata and detected VRAM, instead of applying one blanket setting to every
+# model regardless of size (which overflows VRAM into slow shared/system RAM
+# for larger models -- see benchmark-results from real runs on an RTX 3050
+# Laptop, where a uniform --gpu-layers 999 --ctx-size 65536 dropped a 7B model
+# to ~0.8 tok/s).
+# -------------------------------------------------------------------------------
+
+function Read-GgufString ([System.IO.BinaryReader]$Reader) {
+    $len = $Reader.ReadUInt64()
+    if ($len -eq 0) { return '' }
+    $bytes = $Reader.ReadBytes([int]$len)
+    return [System.Text.Encoding]::UTF8.GetString($bytes)
+}
+
+function Read-GgufValue ([System.IO.BinaryReader]$Reader, [uint32]$Type) {
+    switch ($Type) {
+        0  { return $Reader.ReadByte() }                      # UINT8
+        1  { return $Reader.ReadSByte() }                     # INT8
+        2  { return $Reader.ReadUInt16() }                    # UINT16
+        3  { return $Reader.ReadInt16() }                     # INT16
+        4  { return $Reader.ReadUInt32() }                    # UINT32
+        5  { return $Reader.ReadInt32() }                     # INT32
+        6  { return $Reader.ReadSingle() }                    # FLOAT32
+        7  { return ($Reader.ReadByte() -ne 0) }               # BOOL
+        8  { return (Read-GgufString $Reader) }                # STRING
+        10 { return $Reader.ReadUInt64() }                    # UINT64
+        11 { return $Reader.ReadInt64() }                     # INT64
+        12 { return $Reader.ReadDouble() }                    # FLOAT64
+        9 {                                                    # ARRAY
+            $elemType = $Reader.ReadUInt32()
+            $arrLen   = $Reader.ReadUInt64()
+            $arr = New-Object System.Collections.Generic.List[object]
+            for ($i = 0UL; $i -lt $arrLen; $i++) { $arr.Add((Read-GgufValue $Reader $elemType)) }
+            return $arr
+        }
+        default { throw "Unknown GGUF value type $Type" }
+    }
+}
+
+function Read-GgufMetadata ([string]$Path) {
+    # Minimal GGUF (v2/v3) metadata-only parser -- just enough to read the
+    # architecture hyperparameters needed for VRAM/KV-cache sizing, without
+    # depending on llama.cpp's own tooling being installed.
+    $result = @{}
+    $fs = [System.IO.File]::OpenRead($Path)
+    try {
+        $br = New-Object System.IO.BinaryReader($fs)
+        $magic = $br.ReadBytes(4)
+        if (($magic[0] -ne 0x47) -or ($magic[1] -ne 0x47) -or ($magic[2] -ne 0x55) -or ($magic[3] -ne 0x46)) {
+            return $result
+        }
+        $null = $br.ReadUInt32()      # version
+        $null = $br.ReadUInt64()      # tensor_count
+        $kvCount = $br.ReadUInt64()
+
+        for ($i = 0UL; $i -lt $kvCount; $i++) {
+            $key   = Read-GgufString $br
+            $type  = $br.ReadUInt32()
+            $value = Read-GgufValue $br $type
+            $result[$key] = $value
+        }
+    } catch {
+        return @{}
+    } finally {
+        $fs.Close()
+    }
+    return $result
+}
+
+function Get-GgufModelInfo ([string]$Path) {
+    $meta = Read-GgufMetadata -Path $Path
+    if (-not $meta -or -not $meta.ContainsKey('general.architecture')) { return $null }
+    $arch = $meta['general.architecture']
+
+    $blockCount  = $meta["$arch.block_count"]
+    $headCount   = $meta["$arch.attention.head_count"]
+    $headCountKv = $meta["$arch.attention.head_count_kv"]
+    $embedLength = $meta["$arch.embedding_length"]
+    $ctxLength   = $meta["$arch.context_length"]
+
+    if (-not $headCountKv) { $headCountKv = $headCount }   # no GQA -> same as head_count
+    if (-not $blockCount -or -not $headCount -or -not $embedLength) { return $null }
+
+    return [PSCustomObject]@{
+        Architecture    = $arch
+        BlockCount      = [int]$blockCount
+        HeadCount       = [int]$headCount
+        HeadCountKv     = [int]$headCountKv
+        EmbeddingLength = [int]$embedLength
+        HeadDim         = [double]$embedLength / [double]$headCount
+        MaxContext      = if ($ctxLength) { [int]$ctxLength } else { 0 }
+        FileSizeBytes   = (Get-Item $Path).Length
+    }
+}
+
+function Get-GpuVramMb {
+    if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) { return $null }
+    try {
+        $line = (nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>$null) | Select-Object -First 1
+        if ($line) { return [int]($line.Trim()) }
+    } catch { }
+    return $null
+}
+
+function Get-TunedModelParams ($Info, [int]$DesiredCtx, [int]$VramMb, [bool]$KvQuant) {
+    # KV cache bytes/token = 2 (K+V) * n_layers * n_kv_heads * head_dim * bytes_per_element.
+    # q8_0 is ~1 byte/element (plus small per-block overhead); unquantized (f16) is 2 bytes.
+    $bytesPerKvElem  = if ($KvQuant) { 1.0625 } else { 2.0 }
+    $kvBytesPerToken = 2 * $Info.BlockCount * $Info.HeadCountKv * $Info.HeadDim * $bytesPerKvElem
+
+    $headroomMb  = 768   # OS desktop/compositor/other GPU clients
+    $computeMb   = 512   # rough allowance for compute buffers/activations
+    $availableMb = $VramMb - $headroomMb - $computeMb
+    $weightMb    = $Info.FileSizeBytes / 1MB
+
+    $maxCtxAllowed = if ($Info.MaxContext -gt 0) { [Math]::Min($DesiredCtx, $Info.MaxContext) } else { $DesiredCtx }
+    $ctxSteps = @($maxCtxAllowed, 32768, 16384, 8192, 4096, 2048) |
+                Where-Object { $_ -gt 0 -and $_ -le $maxCtxAllowed } |
+                Sort-Object -Descending -Unique
+
+    # Try full GPU offload first, shrinking context until weights + KV cache fit.
+    foreach ($ctx in $ctxSteps) {
+        $kvMb = ($kvBytesPerToken * $ctx) / 1MB
+        if (($weightMb + $kvMb) -le $availableMb) {
+            return @{ CtxSize = $ctx; GpuLayers = 999; FullOffload = $true; EstimatedVramMb = [Math]::Round($weightMb + $kvMb) }
+        }
+    }
+
+    # Doesn't fit even at the smallest context with full offload -- partially offload layers.
+    $floorCtx = if ($ctxSteps.Count -gt 0) { $ctxSteps[-1] } else { [Math]::Min(2048, [Math]::Max($maxCtxAllowed, 1)) }
+    $kvMb = ($kvBytesPerToken * $floorCtx) / 1MB
+    $vramForWeights = $availableMb - $kvMb
+
+    if ($vramForWeights -le 0 -or $Info.BlockCount -le 0) {
+        return @{ CtxSize = $floorCtx; GpuLayers = 0; FullOffload = $false; EstimatedVramMb = [Math]::Round([Math]::Max($kvMb, 0)) }
+    }
+    $perLayerMb = $weightMb / $Info.BlockCount
+    $layersFit  = [Math]::Max(0, [Math]::Min($Info.BlockCount, [int]([Math]::Floor($vramForWeights / $perLayerMb))))
+
+    return @{ CtxSize = $floorCtx; GpuLayers = $layersFit; FullOffload = $false; EstimatedVramMb = [Math]::Round(($layersFit * $perLayerMb) + $kvMb) }
+}
+
+function Read-AutoTuneSharedParams {
+    # Like Read-ModelParams, minus the context-size/GPU-offload prompts -- those are
+    # computed per model instead of asked once for all models.
+    $d = (Read-Settings).Params
+
+    $ctxStr = (Read-Host "  Ideal context window size, used where VRAM allows it [$($d.CtxVal)]").Trim()
+    $ctxVal = 0
+    if (-not [int]::TryParse($ctxStr, [ref]$ctxVal) -or $ctxVal -le 0) { $ctxVal = $d.CtxVal }
+
+    $outStr = (Read-Host "  Max output tokens for opencode [$($d.OutVal)]").Trim()
+    $outVal = 0
+    if (-not [int]::TryParse($outStr, [ref]$outVal) -or $outVal -le 0) { $outVal = $d.OutVal }
+
+    $parallelStr = (Read-Host "  Parallel requests (--parallel) [$($d.Parallel)]").Trim()
+    $parallelVal = 0
+    if (-not [int]::TryParse($parallelStr, [ref]$parallelVal) -or $parallelVal -le 0) { $parallelVal = $d.Parallel }
+
+    $kvQuantDefault = if ($null -ne $d.KvQuant) { $d.KvQuant } else { $true }
+    $kvQuant = Read-Confirm 'KV Cache Quantization (--cache-type-k/v q8_0, reduces VRAM -- recommended for auto-tuning)?' -Default $kvQuantDefault
+
+    $tempStr    = Read-OptionalParam 'Temperature     ' $d.TempStr
+    $topPStr    = Read-OptionalParam 'Top_P           ' $d.TopPStr
+    $topKStr    = Read-OptionalParam 'Top_K           ' $d.TopKStr
+    $minPStr    = Read-OptionalParam 'Min_P           ' $d.MinPStr
+    $repPenStr  = Read-OptionalParam 'Repeat Penalty  ' $d.RepPenStr
+    $presPenStr = Read-OptionalParam 'Presence Penalty' $d.PresPenStr
+
+    return @{
+        CtxVal = $ctxVal;  OutVal      = $outVal
+        Parallel = $parallelVal
+        KvQuant = $kvQuant; TempStr    = $tempStr
+        TopPStr = $topPStr; TopKStr    = $topKStr
+        MinPStr = $minPStr; RepPenStr  = $repPenStr
+        PresPenStr = $presPenStr
+    }
+}
+
+function Get-AutoTunedParamsForModels ($Files) {
+    $vramMb = Get-GpuVramMb
+    if (-not $vramMb) {
+        Write-Warn 'Could not detect NVIDIA GPU VRAM via nvidia-smi -- auto-tune is unavailable.'
+        return $null
+    }
+    Write-Info "Detected GPU VRAM: $vramMb MB"
+
+    Write-Host ''
+    Write-Host '  -- Auto-tune shared settings (context/GPU offload are computed per model) --' -ForegroundColor Yellow
+    Write-Host ''
+    $baseParams = Read-AutoTuneSharedParams
+    Save-Settings @{ Params = $baseParams }
+    Write-Host ''
+
+    $result = @{}
+    foreach ($file in $Files) {
+        $name = [System.IO.Path]::GetFileNameWithoutExtension($file.Name)
+        $info = Get-GgufModelInfo -Path $file.FullName
+        if (-not $info) {
+            Write-Warn "Could not read GGUF metadata for '$name' -- will configure it manually instead."
+            continue
+        }
+
+        $tuned = Get-TunedModelParams -Info $info -DesiredCtx $baseParams.CtxVal -VramMb $vramMb -KvQuant $baseParams.KvQuant
+        $entryParams = $baseParams.Clone()
+        $entryParams.CtxVal = $tuned.CtxSize
+        if ($tuned.FullOffload) {
+            $entryParams.FullGpu   = $true
+            $entryParams.GpuLayers = $null
+        } else {
+            $entryParams.FullGpu   = $false
+            $entryParams.GpuLayers = $tuned.GpuLayers
+        }
+
+        $offloadLabel = if ($tuned.FullOffload) { 'full GPU offload' } else { "$($tuned.GpuLayers)/$($info.BlockCount) layers on GPU" }
+        Write-Ok "$name -> ctx=$($tuned.CtxSize), $offloadLabel (est. ~$($tuned.EstimatedVramMb) MB VRAM)"
+        $result[$name] = $entryParams
+    }
+    return $result
+}
+
+# -------------------------------------------------------------------------------
 # Parameter helpers  (shared between config wizard and --scan)
 # -------------------------------------------------------------------------------
 
@@ -1336,6 +1559,7 @@ function Build-ModelEntry ([string]$Name, [string]$ModelPath, [hashtable]$Params
     $llamaServerExe = Join-Path $LlamaCppDir 'llama-server.exe'
     $cmd = "$llamaServerExe -m `"$ModelPath`" --port `${PORT} --ctx-size $($Params.CtxVal)"
     if ($Params.FullGpu)                                         { $cmd += ' --gpu-layers 999' }
+    elseif ($Params.GpuLayers)                                   { $cmd += " --gpu-layers $($Params.GpuLayers)" }
     if ($Params.Parallel -gt 1)                                  { $cmd += " --parallel $($Params.Parallel)" }
     if ($Params.KvQuant)                                         { $cmd += ' --cache-type-k q8_0 --cache-type-v q8_0' }
     if (-not [string]::IsNullOrEmpty($Params.TempStr))          { $cmd += " --temp $($Params.TempStr)" }
@@ -1431,10 +1655,13 @@ function New-LlamaSwapConfig ([string]$ModelDir, [bool]$Force = $false) {
     $existingCmds   = Read-ConfigModels
     $existingLimits = Read-OpencodeModels
 
-    $sharedParams = $null
+    $sharedParams  = $null
+    $autoTuned     = $null
     if ($total -gt 1) {
         Write-Host ''
-        if (Read-Confirm 'Use the same parameters for all models?') {
+        if (Read-Confirm 'Auto-tune per-model context/GPU offload based on detected VRAM?') {
+            $autoTuned = Get-AutoTunedParamsForModels -Files $ggufFiles
+        } elseif (Read-Confirm 'Use the same parameters for all models?') {
             Write-Host ''
             Write-Host '  -- Shared parameters (applied to all models) --' -ForegroundColor Yellow
             Write-Host ''
@@ -1452,7 +1679,9 @@ function New-LlamaSwapConfig ([string]$ModelDir, [bool]$Force = $false) {
         Write-Host "  -- Model $idx/$total : $name" -ForegroundColor Yellow
         Write-Host ''
 
-        if ($sharedParams) {
+        if ($autoTuned -and $autoTuned.ContainsKey($name)) {
+            $entryParams = $autoTuned[$name]
+        } elseif ($sharedParams) {
             $entryParams = $sharedParams
         } else {
             # Use this model's existing config.yaml values as defaults; fall back to global settings for new models

@@ -20,10 +20,16 @@
 .PARAMETER Rescan
     Re-scan the model directory and regenerate config.yaml and opencode.json without
     downloading or updating any binaries.
+.PARAMETER Recommend
+    Before the model scan, invoke whichllm and/or llmfit (external tools, installed
+    on request) to recommend a model for this hardware, display the recommendation(s),
+    then run the model scan/config wizard with that recommendation pre-filling
+    GPU-offload defaults for any matching model. Never downloads binaries or models.
 #>
 param(
     [switch]$Reconfigure,
-    [switch]$Scan
+    [switch]$Scan,
+    [switch]$Recommend
 )
 
 Set-StrictMode -Version Latest
@@ -41,6 +47,9 @@ $LlamaSwapDir   = Join-Path $ScriptRoot 'llama-swap'
 $LlamaCppDir    = Join-Path $ScriptRoot 'llama.cpp'
 $DownloadDir    = Join-Path $ScriptRoot '.downloads'
 $SettingsFile   = Join-Path $ScriptRoot 'settings.json'
+
+# Populated only when -Recommend is used; read via Get-RecommendationHintFor.
+$script:Recommendation = $null
 
 $GH_API             = 'https://api.github.com/repos'
 $REPO_LLAMA_SWAP    = 'mostlygeek/llama-swap'
@@ -680,6 +689,552 @@ function Install-Or-Update-LlamaCpp ([switch]$ForceMenu) {
 }
 
 # -------------------------------------------------------------------------------
+# Model recommendation (whichllm / llmfit)
+# -------------------------------------------------------------------------------
+# These tools' scoring engines are NOT reimplemented here -- they are invoked as
+# external decision engines and their JSON output is parsed and surfaced. Their
+# benchmark data changes continuously; re-implementing that in PowerShell would
+# be a maintenance burden with no upside.
+#
+# Field names in ConvertTo-WhichllmSummary / ConvertTo-LlmfitSummary are best-effort
+# based on each tool's documented --json output. Verify against a live
+# `whichllm --json` / `llmfit recommend --use-case coding --json` run and adjust
+# the candidate property names in Get-FirstProperty calls below if a tool's schema
+# has since changed -- lookups degrade to $null rather than throwing.
+#
+# Adjacent tools (llm-checker, local-llm-workbench) were evaluated and deliberately
+# not integrated -- see conversation/task notes; revisit only if whichllm/llmfit
+# prove insufficient.
+
+function Test-CommandAvailable ([string]$Name) {
+    return [bool](Get-Command $Name -ErrorAction SilentlyContinue)
+}
+
+function Get-FirstProperty ($Obj, [string[]]$Names) {
+    if (-not $Obj) { return $null }
+    foreach ($n in $Names) {
+        if ($Obj.PSObject.Properties.Name -contains $n -and $null -ne $Obj.$n) { return $Obj.$n }
+    }
+    return $null
+}
+
+function Install-Whichllm {
+    if (Test-CommandAvailable 'whichllm') { return $true }
+    Write-Warn 'whichllm is not installed.'
+    if (-not (Read-Confirm 'Install whichllm now (uv tool install / pip install)?' -Default $false)) { return $false }
+
+    if (Test-CommandAvailable 'uv') {
+        Write-Do 'Running: uv tool install whichllm'
+        uv tool install whichllm
+    } elseif (Test-CommandAvailable 'pip') {
+        Write-Do 'Running: pip install --user whichllm'
+        pip install --user whichllm
+    } else {
+        Write-Warn 'Neither uv nor pip found on PATH. Install Python (or uv) first, then re-run.'
+        return $false
+    }
+
+    if (-not (Test-CommandAvailable 'whichllm')) {
+        Write-Warn 'whichllm still not found on PATH after install. You may need to open a new shell.'
+        return $false
+    }
+    Write-Ok 'whichllm installed.'
+    return $true
+}
+
+function Invoke-WhichllmJson ([string[]]$ExtraArgs = @()) {
+    $allArgs = @('--json') + $ExtraArgs
+    try {
+        $raw = & whichllm @allArgs 2>$null
+        if (-not $raw) { return $null }
+        return ($raw -join "`n") | ConvertFrom-Json
+    } catch {
+        Write-Warn "whichllm invocation failed (whichllm $($allArgs -join ' ')): $_"
+        return $null
+    }
+}
+
+function ConvertTo-WhichllmSummary ($Json) {
+    # Real schema captured from whichllm 0.5.15 --json on 2026-08-03:
+    # { hardware: {...}, models: [ { rank, model_id, artifact_filename, quant_type,
+    #   fit_type, estimated_tok_per_sec, speed_confidence, speed_range_tok_per_sec: [lo, hi],
+    #   quality_score, can_run, warnings, ... }, ... ] }
+    if (-not $Json) { return $null }
+    $top = $null
+    if (($Json.PSObject.Properties.Name -contains 'models') -and $Json.models -and $Json.models.Count -gt 0) {
+        $top = $Json.models[0]
+    } elseif ($Json.PSObject.Properties.Name -contains 'model_id') {
+        $top = $Json
+    }
+    if (-not $top) { return $null }
+
+    $modelId      = Get-FirstProperty $top @('model_id')
+    $artifactFile = Get-FirstProperty $top @('artifact_filename')
+    $displayName  = if ($artifactFile) { [System.IO.Path]::GetFileNameWithoutExtension($artifactFile) }
+                    elseif ($modelId)  { ($modelId -split '/')[-1] }
+                    else               { $null }
+
+    return [PSCustomObject]@{
+        Name           = $displayName
+        ModelId        = $modelId
+        ArtifactFile   = $artifactFile
+        ArtifactRepoId = Get-FirstProperty $top @('artifact_repo_id')
+        Quant        = Get-FirstProperty $top @('quant_type', 'quant')
+        FitType      = Get-FirstProperty $top @('fit_type', 'fit')
+        TokPerSec    = Get-FirstProperty $top @('estimated_tok_per_sec', 'tokens_per_second', 'speed')
+        Confidence   = Get-FirstProperty $top @('speed_confidence', 'confidence')
+        SpeedRange   = Get-FirstProperty $top @('speed_range_tok_per_sec', 'speed_range', 'confidence_range')
+        QualityScore = Get-FirstProperty $top @('quality_score')
+        CanRun       = Get-FirstProperty $top @('can_run')
+        Warnings     = Get-FirstProperty $top @('warnings')
+        Raw          = $Json
+    }
+}
+
+function Get-WhichllmHardwareNote ($Json) {
+    # Reports the actually-detected memory bandwidth for the primary discrete GPU
+    # (via WMI Win32_VideoController inside whichllm), rather than inferring
+    # detection success/failure from the per-model speed_confidence label --
+    # speed_confidence is frequently "low" for partial_offload fits even when
+    # bandwidth WAS detected correctly (that's inherent offload-speed uncertainty).
+    if (-not $Json -or -not ($Json.PSObject.Properties.Name -contains 'hardware')) { return $null }
+    $gpus = $Json.hardware.gpus
+    if (-not $gpus) { return $null }
+    $discrete = $gpus | Where-Object { $_.vendor -eq 'nvidia' -or -not $_.shared_memory } | Select-Object -First 1
+    if (-not $discrete) { return $null }
+    return [PSCustomObject]@{ Name = $discrete.name; BandwidthGbps = $discrete.memory_bandwidth_gbps }
+}
+
+function Get-WhichllmRecommendation {
+    Write-Section 'whichllm recommendation'
+
+    if (-not (Test-CommandAvailable 'whichllm')) {
+        if (-not (Install-Whichllm)) {
+            Write-Info 'Skipping whichllm recommendation.'
+            return $null
+        }
+    }
+
+    Write-Do 'Running: whichllm --json  (default / ambitious mode)'
+    $defaultJson = Invoke-WhichllmJson
+    $default     = ConvertTo-WhichllmSummary $defaultJson
+
+    Write-Do 'Running: whichllm --gpu-only --speed usable --vram-headroom 1GB --json  (conservative mode)'
+    $conservativeJson = Invoke-WhichllmJson -ExtraArgs @('--gpu-only', '--speed', 'usable', '--vram-headroom', '1GB')
+    $conservative     = ConvertTo-WhichllmSummary $conservativeJson
+
+    $hw = Get-WhichllmHardwareNote -Json $defaultJson
+    if ($hw) {
+        if ($null -eq $hw.BandwidthGbps) {
+            Write-Warn "whichllm could not determine memory bandwidth for $($hw.Name) via WMI -- its speed estimates for this GPU default to low confidence."
+        } else {
+            Write-Info "Detected GPU: $($hw.Name) ($($hw.BandwidthGbps) GB/s memory bandwidth via WMI)."
+        }
+    }
+
+    foreach ($s in @($default, $conservative)) {
+        if ($s -and $s.Confidence -and ([string]$s.Confidence).ToLower() -eq 'low' -and $hw -and $null -ne $hw.BandwidthGbps) {
+            Write-Info "Note: 'low' speed confidence here reflects inherent partial-offload estimation uncertainty (see the model's speed_range), not a hardware-detection failure."
+        }
+    }
+
+    if ($default) {
+        $range = if ($default.SpeedRange) { " range=[$($default.SpeedRange[0])-$($default.SpeedRange[1])]" } else { '' }
+        Write-Ok "Default mode top pick      : $($default.Name) [$($default.Quant)] fit=$($default.FitType) speed=$($default.TokPerSec)$range ($($default.Confidence))"
+    }
+    if ($conservative) {
+        $range = if ($conservative.SpeedRange) { " range=[$($conservative.SpeedRange[0])-$($conservative.SpeedRange[1])]" } else { '' }
+        Write-Ok "Conservative mode top pick  : $($conservative.Name) [$($conservative.Quant)] fit=$($conservative.FitType) speed=$($conservative.TokPerSec)$range ($($conservative.Confidence))"
+    }
+    if (-not $default -and -not $conservative) {
+        Write-Warn 'whichllm produced no usable output.'
+    }
+
+    return @{ Default = $default; Conservative = $conservative; RawDefault = $defaultJson; RawConservative = $conservativeJson }
+}
+
+function Install-Llmfit {
+    if (Test-CommandAvailable 'llmfit') { return $true }
+    Write-Warn 'llmfit is not installed.'
+    if (-not (Read-Confirm 'Download the llmfit Windows binary from its latest GitHub release?' -Default $false)) { return $false }
+
+    $repo = 'AlexsJones/llmfit'
+    try {
+        $rel = Get-LatestRelease -Repo $repo
+    } catch {
+        Write-Warn "Could not fetch llmfit releases: $_"
+        return $false
+    }
+
+    $asset = $rel.assets | Where-Object {
+        $_.name -match '(?i)windows' -and $_.name -match '(?i)(x86_64|amd64|x64)' -and $_.name -match '\.(zip|exe)$'
+    } | Select-Object -First 1
+    if (-not $asset) {
+        Write-Warn 'Could not find a Windows asset in the latest llmfit release. Available assets:'
+        $rel.assets | ForEach-Object { Write-Info "  $($_.name)" }
+        return $false
+    }
+
+    if (-not (Test-Path $DownloadDir)) { New-Item -ItemType Directory -Path $DownloadDir -Force | Out-Null }
+    $toolsDir = Join-Path $ScriptRoot '.tools\llmfit'
+    New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
+
+    if ($asset.name -match '\.zip$') {
+        $zip = Join-Path $DownloadDir $asset.name
+        Invoke-Download -Url $asset.browser_download_url -OutFile $zip
+        Expand-ToDir -Zip $zip -Dest $toolsDir
+    } else {
+        $exePath = Join-Path $toolsDir 'llmfit.exe'
+        Invoke-Download -Url $asset.browser_download_url -OutFile $exePath
+    }
+
+    $exe = Get-ChildItem $toolsDir -Filter 'llmfit*.exe' -Recurse | Select-Object -First 1
+    if (-not $exe) {
+        Write-Warn 'Downloaded llmfit but could not locate llmfit.exe inside the download.'
+        return $false
+    }
+
+    # Session-only PATH addition; a signed precompiled binary needs no build step,
+    # but making the PATH change persistent is left to the user rather than done silently.
+    $env:PATH = "$($exe.DirectoryName);$env:PATH"
+    Write-Ok "llmfit installed to $($exe.DirectoryName) (added to PATH for this session only)."
+    Write-Info 'Add that folder to your permanent PATH if you want llmfit available in new shells.'
+    return $true
+}
+
+function Invoke-LlmfitJson ([string[]]$ExtraArgs = @()) {
+    $allArgs = @('recommend') + $ExtraArgs + @('--json')
+    try {
+        $raw = & llmfit @allArgs 2>$null
+        if (-not $raw) { return $null }
+        return ($raw -join "`n") | ConvertFrom-Json
+    } catch {
+        Write-Warn "llmfit invocation failed (llmfit $($allArgs -join ' ')): $_"
+        return $null
+    }
+}
+
+function ConvertTo-LlmfitSummary ($Json) {
+    # Real schema captured from llmfit 1.1.7 --json on 2026-08-03:
+    # { models: [ { name, best_quant, estimated_tps, fit_level, score,
+    #   score_components: { context, fit, quality, speed }, notes: [...], ... } ], system: {...} }
+    if (-not $Json) { return $null }
+    $top = $null
+    if (($Json.PSObject.Properties.Name -contains 'models') -and $Json.models -and $Json.models.Count -gt 0) {
+        $top = $Json.models[0]
+    } elseif ($Json.PSObject.Properties.Name -contains 'name') {
+        $top = $Json
+    }
+    if (-not $top) { return $null }
+
+    $rawName = Get-FirstProperty $top @('name', 'model')
+    # llmfit's name is a full HF-style repo id (e.g. "Qwen/Qwen2.5-Coder-3B"); use the
+    # last path segment for matching against local .gguf filenames, same as whichllm's Name.
+    $displayName = if ($rawName) { ($rawName -split '/')[-1] } else { $null }
+    $comp        = Get-FirstProperty $top @('score_components')
+    $notes       = Get-FirstProperty $top @('notes')
+
+    return [PSCustomObject]@{
+        Name          = $displayName
+        FullName      = $rawName
+        Quant         = Get-FirstProperty $top @('best_quant', 'quant')
+        FitType       = Get-FirstProperty $top @('fit_level', 'fit_label', 'run_mode')
+        Score         = Get-FirstProperty $top @('score')
+        QualityScore  = if ($comp) { Get-FirstProperty $comp @('quality') } else { $null }
+        SpeedScore    = if ($comp) { Get-FirstProperty $comp @('speed') } else { $null }
+        FitScore      = if ($comp) { Get-FirstProperty $comp @('fit') } else { $null }
+        ContextScore  = if ($comp) { Get-FirstProperty $comp @('context') } else { $null }
+        TokPerSec     = Get-FirstProperty $top @('estimated_tps', 'measured_tps')
+        Justification = if ($notes) { ($notes -join '; ') } else { Get-FirstProperty $top @('justification', 'reason') }
+        GgufSources   = Get-FirstProperty $top @('gguf_sources')
+        Raw           = $Json
+    }
+}
+
+function Get-LlmfitRecommendation {
+    Write-Section 'llmfit recommendation (cross-check)'
+
+    if (-not (Test-CommandAvailable 'llmfit')) {
+        if (-not (Install-Llmfit)) {
+            Write-Info 'Skipping llmfit recommendation.'
+            return $null
+        }
+    }
+
+    Write-Do 'Running: llmfit recommend --use-case coding --json'
+    $json    = Invoke-LlmfitJson -ExtraArgs @('--use-case', 'coding')
+    $summary = ConvertTo-LlmfitSummary $json
+
+    if ($summary) {
+        Write-Ok "llmfit top pick: $($summary.Name) [$($summary.Quant)] fit=$($summary.FitType) score=$($summary.Score) tok/s=$($summary.TokPerSec) (quality=$($summary.QualityScore) speed=$($summary.SpeedScore) fit=$($summary.FitScore) context=$($summary.ContextScore))"
+        if ($summary.Justification) { Write-Info "  $($summary.Justification)" }
+    } else {
+        Write-Warn 'llmfit produced no usable output.'
+    }
+
+    return @{ Summary = $summary; Raw = $json }
+}
+
+function Resolve-RecommendationTieBreak ($Whichllm, $Llmfit) {
+    # Deterministic, side-effect-free tie-break used only when whichllm's default pick and
+    # llmfit's pick disagree. Rules, in priority order:
+    #   1. Never prefer a pick whichllm itself flags as not runnable (can_run: false).
+    #   2. Prefer the pick with the higher quality score (both tools report a 0-1 "quality"
+    #      component from a quality benchmark, so they're on the same scale).
+    #   3. If quality scores are missing/tied, default to llmfit, since its score already
+    #      blends quality/speed/fit/context, vs whichllm default mode being explicitly "ambitious".
+    $w = if ($Whichllm -and $Whichllm.Default) { $Whichllm.Default } else { $null }
+    $l = if ($Llmfit -and $Llmfit.Summary) { $Llmfit.Summary } else { $null }
+    if (-not $w -or -not $l) { return $null }
+    if ($w.Name -and $l.Name -and ($w.Name -eq $l.Name)) { return $null }
+
+    if (($w.PSObject.Properties.Name -contains 'CanRun') -and ($w.CanRun -eq $false)) {
+        return @{ Winner = 'llmfit'; WinnerModel = $l; Reason = "whichllm's own pick is flagged can_run=false" }
+    }
+
+    $wQuality = 0.0; $lQuality = 0.0
+    $wHasQuality = [double]::TryParse([string]$w.QualityScore, [ref]$wQuality)
+    $lHasQuality = [double]::TryParse([string]$l.QualityScore, [ref]$lQuality)
+
+    if ($wHasQuality -and $lHasQuality -and ($wQuality -ne $lQuality)) {
+        if ($wQuality -gt $lQuality) {
+            return @{ Winner = 'whichllm'; WinnerModel = $w; Reason = "higher quality score ($wQuality vs $lQuality)" }
+        }
+        return @{ Winner = 'llmfit'; WinnerModel = $l; Reason = "higher quality score ($lQuality vs $wQuality)" }
+    }
+
+    return @{ Winner = 'llmfit'; WinnerModel = $l; Reason = 'quality scores unavailable or tied; llmfit score already blends fit/quality/speed/context' }
+}
+
+function Show-RecommendationComparison ($Whichllm, $Llmfit) {
+    Write-Section 'whichllm vs llmfit'
+
+    $wName = if ($Whichllm -and $Whichllm.Default) { $Whichllm.Default.Name } else { $null }
+    $lName = if ($Llmfit -and $Llmfit.Summary) { $Llmfit.Summary.Name } else { $null }
+
+    Write-Host "  whichllm (default)      : $wName" -ForegroundColor White
+    if ($Whichllm -and $Whichllm.Conservative) {
+        Write-Host "  whichllm (conservative)  : $($Whichllm.Conservative.Name)" -ForegroundColor White
+    }
+    Write-Host "  llmfit (coding)          : $lName" -ForegroundColor White
+    Write-Host ''
+
+    $tieBreak = $null
+    if ($wName -and $lName) {
+        if ($wName -eq $lName) {
+            Write-Ok 'whichllm and llmfit agree on the top model.'
+        } else {
+            $tieBreak = Resolve-RecommendationTieBreak -Whichllm $Whichllm -Llmfit $Llmfit
+            Write-Warn 'whichllm and llmfit DISAGREE on the top model -- review both justifications above.'
+            if ($tieBreak) {
+                Write-Info "Auto tie-break picked '$($tieBreak.Winner)' -> $($tieBreak.WinnerModel.Name): $($tieBreak.Reason)"
+                Write-Info 'This only orders which pick downstream steps (config defaults, download) treat as primary -- both are still shown above.'
+            }
+        }
+    }
+
+    return $tieBreak
+}
+
+function Test-BackendMismatch ([string]$RecommendedFitType, [string]$InstalledBuildType) {
+    # Flags cases where following the recommendation would require a different
+    # llama.cpp build type than what's currently installed (tracked via .buildtype).
+    # This is the real analogue of "needs a non-mainline binary" for this repo --
+    # there is no VBR-style binary-protection mechanism here to consider.
+    if (-not $RecommendedFitType -or -not $InstalledBuildType) { return }
+    $needsGpu    = $RecommendedFitType -match 'gpu'
+    $hasGpuBuild = $InstalledBuildType -match '^(cuda-|vulkan)'
+    if ($needsGpu -and -not $hasGpuBuild) {
+        Write-Warn "Recommendation assumes GPU offload ('$RecommendedFitType') but the installed llama.cpp build is '$InstalledBuildType' (no GPU backend)."
+        Write-Warn "Run 'install.ps1 -Reconfigure' and pick a CUDA/Vulkan build to follow this recommendation -- that is outside the standard update-only flow."
+    }
+}
+
+function Write-RecommendationLog ($Recommendation, [string]$ChosenModelName = '') {
+    if (-not $Recommendation) { return }
+    if (-not (Test-Path $LlamaSwapDir)) { New-Item -ItemType Directory -Path $LlamaSwapDir -Force | Out-Null }
+
+    $logPath = Join-Path $LlamaSwapDir 'recommendation.log'
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add("==== $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ====")
+
+    if ($Recommendation.Whichllm) {
+        $w = $Recommendation.Whichllm
+        if ($w.Default) {
+            $range = if ($w.Default.SpeedRange) { " range=[$($w.Default.SpeedRange[0])-$($w.Default.SpeedRange[1])]" } else { '' }
+            $lines.Add("whichllm default      : $($w.Default.Name) [$($w.Default.Quant)] fit=$($w.Default.FitType) speed=$($w.Default.TokPerSec)$range confidence=$($w.Default.Confidence)")
+        }
+        if ($w.Conservative) {
+            $range = if ($w.Conservative.SpeedRange) { " range=[$($w.Conservative.SpeedRange[0])-$($w.Conservative.SpeedRange[1])]" } else { '' }
+            $lines.Add("whichllm conservative : $($w.Conservative.Name) [$($w.Conservative.Quant)] fit=$($w.Conservative.FitType) speed=$($w.Conservative.TokPerSec)$range confidence=$($w.Conservative.Confidence)")
+        }
+    }
+    if ($Recommendation.Llmfit -and $Recommendation.Llmfit.Summary) {
+        $l = $Recommendation.Llmfit.Summary
+        $lines.Add("llmfit (coding)       : $($l.Name) [$($l.Quant)] fit=$($l.FitType) score=$($l.Score) tok/s=$($l.TokPerSec) (quality=$($l.QualityScore) speed=$($l.SpeedScore) fit=$($l.FitScore) context=$($l.ContextScore))")
+        if ($l.Justification) { $lines.Add("  justification: $($l.Justification)") }
+    }
+    if ($Recommendation.TieBreak) {
+        $tb = $Recommendation.TieBreak
+        $lines.Add("Auto tie-break        : $($tb.Winner) -> $($tb.WinnerModel.Name) ($($tb.Reason))")
+    }
+    if ($ChosenModelName) {
+        $lines.Add("Matched local .gguf   : $ChosenModelName")
+    } else {
+        $lines.Add('Matched local .gguf   : (none found in model directory yet)')
+    }
+    $lines.Add('')
+
+    Add-Content -Path $logPath -Value ($lines -join "`r`n") -Encoding UTF8
+    Write-Ok "Decision logged to $logPath"
+}
+
+function Get-RecommendationHintFor ([string]$ModelName) {
+    if (-not $script:Recommendation) { return $null }
+    $w = if ($script:Recommendation.Whichllm -and $script:Recommendation.Whichllm.Default) { $script:Recommendation.Whichllm.Default } else { $null }
+    $l = if ($script:Recommendation.Llmfit -and $script:Recommendation.Llmfit.Summary) { $script:Recommendation.Llmfit.Summary } else { $null }
+
+    # When whichllm and llmfit disagree, check whichever the tie-break picked first.
+    $candidates = @()
+    if ($script:Recommendation.TieBreak -and $script:Recommendation.TieBreak.Winner -eq 'llmfit') {
+        $candidates += $l; $candidates += $w
+    } else {
+        $candidates += $w; $candidates += $l
+    }
+    foreach ($c in $candidates) {
+        if ($c -and $c.Name -and $ModelName -like "*$($c.Name)*") { return $c }
+    }
+    return $null
+}
+
+function Merge-RecommendationDefaults ([hashtable]$Base, $Hint) {
+    $merged = $Base.Clone()
+    if ($Hint.FitType) { $merged.FullGpu = ($Hint.FitType -notmatch 'cpu') }
+    return $merged
+}
+
+function Invoke-RecommendFlow ([string]$InstalledBuildType = '') {
+    Write-Section 'Model Recommendation (-Recommend)'
+    Write-Info 'Invoking whichllm and/or llmfit as external decision engines -- no scoring is done locally in this script.'
+    Write-Host ''
+
+    $whichllm = Get-WhichllmRecommendation
+
+    $llmfit = $null
+    if (Read-Confirm 'Also cross-check with llmfit?' -Default $true) {
+        $llmfit = Get-LlmfitRecommendation
+    }
+
+    $tieBreak = Show-RecommendationComparison -Whichllm $whichllm -Llmfit $llmfit
+
+    $primary = if ($tieBreak -and $tieBreak.Winner -eq 'llmfit') { $tieBreak.WinnerModel } `
+               elseif ($whichllm -and $whichllm.Default) { $whichllm.Default } `
+               else { $null }
+    $fitType = if ($primary) { $primary.FitType } else { $null }
+    Test-BackendMismatch -RecommendedFitType $fitType -InstalledBuildType $InstalledBuildType
+
+    return @{ Whichllm = $whichllm; Llmfit = $llmfit; TieBreak = $tieBreak }
+}
+
+# -------------------------------------------------------------------------------
+# Recommendation download (opt-in, always explicitly confirmed -- never silent)
+# -------------------------------------------------------------------------------
+
+function Get-HuggingFaceFileList ([string]$Repo) {
+    try {
+        $meta = Invoke-RestMethod -Uri "https://huggingface.co/api/models/$Repo" -Headers @{ 'User-Agent' = 'llama-installer/1.0' }
+        return @($meta.siblings | ForEach-Object { $_.rfilename })
+    } catch {
+        Write-Warn "Could not query Hugging Face repo '$Repo': $_"
+        return @()
+    }
+}
+
+function Select-GgufFileForQuant ([string[]]$Files, [string]$Quant) {
+    $ggufFiles = @($Files | Where-Object { $_ -like '*.gguf' -and $_ -notlike '*mmproj*' })
+    if ($ggufFiles.Count -eq 0) { return $null }
+    if ($Quant) {
+        $match = @($ggufFiles | Where-Object { $_ -match [regex]::Escape($Quant) })
+        if ($match.Count -gt 0) { return $match | Select-Object -First 1 }
+    }
+    return $ggufFiles | Select-Object -First 1
+}
+
+function Resolve-RecommendationDownload ($Hint) {
+    # whichllm gives an exact repo+filename when it found a measured GGUF mirror.
+    if (($Hint.PSObject.Properties.Name -contains 'ArtifactRepoId') -and $Hint.ArtifactRepoId -and $Hint.ArtifactFile) {
+        return @{ Repo = $Hint.ArtifactRepoId; FileName = $Hint.ArtifactFile }
+    }
+    # llmfit only gives candidate repos (gguf_sources); resolve the actual filename via the HF API.
+    if (($Hint.PSObject.Properties.Name -contains 'GgufSources') -and $Hint.GgufSources) {
+        foreach ($src in @($Hint.GgufSources)) {
+            $repo = Get-FirstProperty $src @('repo')
+            if (-not $repo) { continue }
+            $files = Get-HuggingFaceFileList -Repo $repo
+            $file  = Select-GgufFileForQuant -Files $files -Quant $Hint.Quant
+            if ($file) { return @{ Repo = $repo; FileName = $file } }
+        }
+    }
+    return $null
+}
+
+function Invoke-RecommendationDownload ($Recommendation, [string]$ModelDir) {
+    if (-not $Recommendation) { return }
+
+    $options = New-Object System.Collections.Generic.List[hashtable]
+    if ($Recommendation.Whichllm -and $Recommendation.Whichllm.Default)      { $options.Add(@{ Label = 'whichllm (default)';      Hint = $Recommendation.Whichllm.Default }) }
+    if ($Recommendation.Whichllm -and $Recommendation.Whichllm.Conservative) { $options.Add(@{ Label = 'whichllm (conservative)'; Hint = $Recommendation.Whichllm.Conservative }) }
+    if ($Recommendation.Llmfit -and $Recommendation.Llmfit.Summary)         { $options.Add(@{ Label = 'llmfit (coding)';          Hint = $Recommendation.Llmfit.Summary }) }
+    if ($options.Count -eq 0) { return }
+
+    Write-Host ''
+    if (-not (Read-Confirm 'Download one of the recommended GGUF models now?' -Default $false)) {
+        Write-Info 'Skipping model download.'
+        return
+    }
+
+    Write-Host ''
+    Write-Host '  Choose which recommendation to download:' -ForegroundColor Cyan
+    for ($i = 0; $i -lt $options.Count; $i++) {
+        $h = $options[$i].Hint
+        $tag = if ($Recommendation.TieBreak -and $Recommendation.TieBreak.WinnerModel -and ($Recommendation.TieBreak.WinnerModel.Name -eq $h.Name)) { '  [tie-break pick]' } else { '' }
+        Write-Host "    [$($i + 1)] $($options[$i].Label): $($h.Name) [$($h.Quant)]$tag" -ForegroundColor White
+    }
+    Write-Host "    [0] Cancel" -ForegroundColor White
+    Write-Host ''
+
+    $choiceStr = (Read-Host '  Selection').Trim()
+    $choiceIdx = 0
+    if (-not [int]::TryParse($choiceStr, [ref]$choiceIdx) -or $choiceIdx -lt 1 -or $choiceIdx -gt $options.Count) {
+        Write-Info 'Cancelled.'
+        return
+    }
+
+    $hint   = $options[$choiceIdx - 1].Hint
+    $target = Resolve-RecommendationDownload -Hint $hint
+    if (-not $target) {
+        Write-Warn "Could not resolve a downloadable GGUF source for '$($hint.Name)'. You'll need to find and download it manually."
+        return
+    }
+
+    Write-Do "Resolved: https://huggingface.co/$($target.Repo)/resolve/main/$($target.FileName)"
+    if (-not (Read-Confirm "Download $($target.FileName) from $($target.Repo) into ${ModelDir}?" -Default $true)) {
+        Write-Info 'Download cancelled.'
+        return
+    }
+
+    if (-not (Test-Path $ModelDir)) { New-Item -ItemType Directory -Path $ModelDir -Force | Out-Null }
+    $destPath = Join-Path $ModelDir $target.FileName
+    if (Test-Path $destPath) {
+        Write-Warn "$($target.FileName) already exists in $ModelDir."
+        if (-not (Read-Confirm 'Overwrite?' -Default $false)) { return }
+    }
+
+    Invoke-Download -Url "https://huggingface.co/$($target.Repo)/resolve/main/$($target.FileName)?download=true" -OutFile $destPath
+    Write-Ok "Downloaded to $destPath"
+}
+
+# -------------------------------------------------------------------------------
 # Model directory selection
 # -------------------------------------------------------------------------------
 
@@ -1195,11 +1750,18 @@ function Invoke-Scan {
         foreach ($file in $addedFiles) {
             $name = [System.IO.Path]::GetFileNameWithoutExtension($file.Name)
             Write-Host "  -- New model $idx/$($addedFiles.Count): $name" -ForegroundColor Yellow
+
+            $hint = Get-RecommendationHintFor -ModelName $name
+            if ($hint) {
+                Write-Ok "  Matches recommendation: $($hint.Name) [$($hint.Quant)] fit=$($hint.FitType) -- pre-filling GPU offload default."
+            }
             Write-Host ''
+
             if ($paramsForNew) {
                 $p = $paramsForNew
             } else {
-                $p = Read-ModelParams
+                $seedDefaults = if ($hint) { Merge-RecommendationDefaults -Base (Read-Settings).Params -Hint $hint } else { $null }
+                $p = Read-ModelParams -Defaults $seedDefaults
                 $lastParams = $p
             }
             $models.Add((Build-ModelEntry -Name $name -ModelPath $file.FullName -Params $p))
@@ -1224,6 +1786,8 @@ function Invoke-Scan {
     $batContent = "@echo off`r`n`"$swapExe`" --config `"$configPath`" --listen $listenAddr`r`npause`r`n"
     Set-Content -Path $batFile -Value $batContent -Encoding ASCII -NoNewline
     Write-Ok 'start-llama-swap.bat updated.'
+
+    return $models
 }
 
 # -------------------------------------------------------------------------------
@@ -1330,6 +1894,41 @@ function Main {
 
     if (-not (Test-Path $DownloadDir)) {
         New-Item -ItemType Directory -Path $DownloadDir -Force | Out-Null
+    }
+
+    $btFile             = Join-Path $LlamaCppDir '.buildtype'
+    $installedBuildType = if (Test-Path $btFile) { (Get-Content $btFile -Raw).Trim() } else { '' }
+
+    # ---- Recommend mode ----------------------------------------------------------
+    # Runs the whichllm/llmfit recommendation, then reuses the same model scan/config
+    # wizard as -Scan (Invoke-Scan) so the model-selection flow itself is not duplicated.
+    # Never touches binaries. A GGUF download is offered but only ever happens after
+    # explicit user confirmation of the exact resolved file -- never automatic/silent.
+    if ($Recommend) {
+        $script:Recommendation = Invoke-RecommendFlow -InstalledBuildType $installedBuildType
+
+        $modelDirForDownload = (Read-Settings).ModelDir
+        if (-not $modelDirForDownload -or -not (Test-Path $modelDirForDownload)) {
+            $modelDirForDownload = Select-ModelDirectory
+        }
+        if ($modelDirForDownload) {
+            Save-Settings @{ ModelDir = $modelDirForDownload }
+            Invoke-RecommendationDownload -Recommendation $script:Recommendation -ModelDir $modelDirForDownload
+        }
+
+        Write-Host ''
+        $configuredModels = Invoke-Scan
+        $matchedNames = @()
+        if ($configuredModels) {
+            $matchedNames = @($configuredModels | Where-Object { Get-RecommendationHintFor -ModelName $_.Name } | ForEach-Object { $_.Name })
+        }
+        Write-RecommendationLog -Recommendation $script:Recommendation -ChosenModelName ($matchedNames -join ', ')
+        Write-Section 'Done'
+        Write-Ok 'Recommendation and model scan complete.'
+        Write-Host ''
+        Write-Host '  Press Enter to exit...' -NoNewline
+        $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+        return
     }
 
     # ---- Scan-only mode ---------------------------------------------------------

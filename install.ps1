@@ -1347,6 +1347,14 @@ function Build-ModelEntry ([string]$Name, [string]$ModelPath, [hashtable]$Params
     return @{ Name = $Name; Cmd = $cmd; ContextLimit = $Params.CtxVal; OutputLimit = $Params.OutVal }
 }
 
+function New-StartBatContent ([string]$SwapExe, [string]$ConfigPath, [string]$ListenAddr) {
+    # Best-effort switch to the Windows "High performance" power plan before launching
+    # llama-swap, since it serves indefinitely -- no restore needed, unlike the
+    # benchmark flow's Set-MaxPerformanceMode/Restore-PerformanceMode pair below.
+    # Silently ignored if it fails (e.g. no admin rights); llama-swap still starts.
+    return "@echo off`r`npowercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c >nul 2>&1`r`n`"$SwapExe`" --config `"$ConfigPath`" --listen $ListenAddr`r`npause`r`n"
+}
+
 function Write-SwapConfig ([System.Collections.Generic.List[hashtable]]$Models, [string]$ConfigPath) {
     $sb = [System.Text.StringBuilder]::new()
     [void]$sb.AppendLine('healthCheckTimeout: 60')
@@ -1631,6 +1639,68 @@ function Read-ExistingListenAddr {
 #     can't be overridden per-request.
 # -------------------------------------------------------------------------------
 
+function Set-MaxPerformanceMode {
+    # Ported from ALTICAP_lib_config.ps1's shared power-management helper: switches
+    # Windows to the High/Ultimate Performance power plan and sets the NVIDIA driver's
+    # "Prefer Maximum Performance" PowerMizer level, so benchmark tok/s numbers aren't
+    # skewed by power-saving throttling. Best-effort -- registry changes need admin
+    # rights and are silently skipped otherwise. Pair with Restore-PerformanceMode.
+    $state = @{ PreviousPlan = $null; NvRegPath = $null; OnBattery = $false }
+
+    $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+    $state.OnBattery = [bool]($bat -and $bat.BatteryStatus -eq 1)
+    if ($state.OnBattery) {
+        Write-Warn 'Running on battery -- plug in for best benchmark performance.'
+    }
+
+    $raw = powercfg /getactivescheme 2>$null
+    if ($raw -match 'GUID[: ]+([a-f0-9]{8}-[a-f0-9-]+)') { $state.PreviousPlan = $Matches[1] }
+    powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Ok 'Power plan -> High performance'
+    } else {
+        powercfg /duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 2>$null
+        $up = (powercfg /list 2>$null) | Where-Object { $_ -match 'e9a42b02' } |
+              ForEach-Object { if ($_ -match 'GUID[: ]+([a-f0-9]{8}-[a-f0-9-]+)') { $Matches[1] } }
+        if ($up) {
+            powercfg /setactive $up 2>$null
+            Write-Ok 'Power plan -> Ultimate performance'
+        }
+    }
+
+    $nvClass = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+    try {
+        $nvKey = Get-ChildItem $nvClass -ErrorAction Stop |
+                 Where-Object {
+                     $d = (Get-ItemProperty $_.PSPath -Name 'DriverDesc' -ErrorAction SilentlyContinue).DriverDesc
+                     $d -and ($d -like '*GeForce*' -or $d -like '*RTX*' -or $d -like '*GTX*' -or $d -like '*Quadro*')
+                 } | Select-Object -First 1
+        if ($nvKey) {
+            Set-ItemProperty $nvKey.PSPath 'PowerMizerEnable'  1 -Type DWord -ErrorAction Stop
+            Set-ItemProperty $nvKey.PSPath 'PowerMizerLevel'   1 -Type DWord -ErrorAction Stop
+            Set-ItemProperty $nvKey.PSPath 'PowerMizerLevelAC' 1 -Type DWord -ErrorAction Stop
+            $state.NvRegPath = $nvKey.PSPath
+            Write-Ok 'NVIDIA GPU -> Prefer maximum performance'
+        }
+    } catch {
+        Write-Info 'NVIDIA PowerMizer registry not accessible (run as Administrator to enable this).'
+    }
+
+    return $state
+}
+
+function Restore-PerformanceMode ($State) {
+    if (-not $State) { return }
+    if ($State.PreviousPlan) {
+        powercfg /setactive $State.PreviousPlan 2>$null
+        Write-Info 'Power plan restored.'
+    }
+    if ($State.NvRegPath) {
+        Set-ItemProperty $State.NvRegPath 'PowerMizerLevel'   0 -Type DWord -ErrorAction SilentlyContinue
+        Set-ItemProperty $State.NvRegPath 'PowerMizerLevelAC' 0 -Type DWord -ErrorAction SilentlyContinue
+    }
+}
+
 function Initialize-BenchmarkPrompts {
     $dir = Join-Path $ScriptRoot 'benchmark-prompts'
     if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
@@ -1820,16 +1890,26 @@ function Invoke-BenchmarkFlow {
 
     $opencodeModels = Read-OpencodeModels
 
-    foreach ($modelName in $selected) {
-        Write-Host ''
-        Write-Section "Benchmarking: $modelName"
-        $configName = ($modelName -replace '[^A-Za-z0-9_-]', '_')
+    Write-Host ''
+    $perfState = $null
+    if (Read-Confirm 'Switch to max performance power mode for the duration of the benchmark (recommended for consistent results)?' -Default $true) {
+        $perfState = Set-MaxPerformanceMode
+    }
 
-        Invoke-BenchmarkSpeed   -BaseUrl $baseUrl -ModelName $modelName -ConfigName $configName -PromptFile $shortQaFile -ResultsDir $resultsDir
-        Invoke-BenchmarkMemory  -BaseUrl $baseUrl -ModelName $modelName -ConfigName $configName -ResultsDir $resultsDir
+    try {
+        foreach ($modelName in $selected) {
+            Write-Host ''
+            Write-Section "Benchmarking: $modelName"
+            $configName = ($modelName -replace '[^A-Za-z0-9_-]', '_')
 
-        $maxCtx = if ($opencodeModels.ContainsKey($modelName)) { $opencodeModels[$modelName].Context } else { 0 }
-        Invoke-BenchmarkContext -BaseUrl $baseUrl -ModelName $modelName -ConfigName $configName -MaxCtx $maxCtx -ResultsDir $resultsDir
+            Invoke-BenchmarkSpeed   -BaseUrl $baseUrl -ModelName $modelName -ConfigName $configName -PromptFile $shortQaFile -ResultsDir $resultsDir
+            Invoke-BenchmarkMemory  -BaseUrl $baseUrl -ModelName $modelName -ConfigName $configName -ResultsDir $resultsDir
+
+            $maxCtx = if ($opencodeModels.ContainsKey($modelName)) { $opencodeModels[$modelName].Context } else { 0 }
+            Invoke-BenchmarkContext -BaseUrl $baseUrl -ModelName $modelName -ConfigName $configName -MaxCtx $maxCtx -ResultsDir $resultsDir
+        }
+    } finally {
+        if ($perfState) { Restore-PerformanceMode -State $perfState }
     }
 
     Write-Host ''
@@ -2011,7 +2091,7 @@ function Invoke-Scan {
 
     $swapExe    = Join-Path $LlamaSwapDir 'llama-swap.exe'
     $batFile    = Join-Path $ScriptRoot 'start-llama-swap.bat'
-    $batContent = "@echo off`r`n`"$swapExe`" --config `"$configPath`" --listen $listenAddr`r`npause`r`n"
+    $batContent = New-StartBatContent -SwapExe $swapExe -ConfigPath $configPath -ListenAddr $listenAddr
     Set-Content -Path $batFile -Value $batContent -Encoding ASCII -NoNewline
     Write-Ok 'start-llama-swap.bat updated.'
 
@@ -2260,7 +2340,7 @@ $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
                     if (-not (Test-Path $batFile)) {
                         $swapExe     = Join-Path $LlamaSwapDir 'llama-swap.exe'
                         $swapCfgFile = Join-Path $LlamaSwapDir 'config.yaml'
-                        $batContent  = "@echo off`r`n`"$swapExe`" --config `"$swapCfgFile`" --listen $($swapCfg.ListenAddr)`r`npause`r`n"
+                        $batContent  = New-StartBatContent -SwapExe $swapExe -ConfigPath $swapCfgFile -ListenAddr $swapCfg.ListenAddr
                         Set-Content -Path $batFile -Value $batContent -Encoding ASCII -NoNewline
                         Write-Ok "start-llama-swap.bat written to $batFile"
                     }

@@ -1726,11 +1726,29 @@ function Initialize-BenchmarkPrompts {
 }
 
 function Test-BenchmarkServerUp ([string]$BaseUrl) {
+    # A plain TCP connect, not an HTTP call to a specific path -- llama-swap doesn't
+    # necessarily serve /health without a "model" context, so a 404 there doesn't mean
+    # the server is down. This only confirms something is listening on the port.
     try {
-        $null = Invoke-RestMethod -Uri "$BaseUrl/health" -TimeoutSec 5 -ErrorAction Stop
-        return $true
+        $uri = [Uri]$BaseUrl
+        $client = [System.Net.Sockets.TcpClient]::new()
+        $task = $client.ConnectAsync($uri.Host, $uri.Port)
+        $ok = $task.Wait(5000) -and $client.Connected
+        $client.Close()
+        return $ok
     } catch {
         return $false
+    }
+}
+
+function Invoke-WarmUp ([string]$BaseUrl, [string]$ModelName) {
+    # llama-swap loads/swaps the backing llama-server process on the first request to
+    # a model. Send a small throwaway request first so that load/swap time doesn't
+    # contaminate the timed speed/context measurements that follow.
+    Write-Do "Warming up $ModelName (loading/swapping model, not timed)..."
+    $r = Invoke-CompletionRequest -BaseUrl $BaseUrl -ModelName $ModelName -Prompt 'Hello' -NPredict 8
+    if (-not $r.Success) {
+        Write-Warn "  Warm-up request failed: $($r.Error)"
     }
 }
 
@@ -1812,9 +1830,30 @@ function Invoke-BenchmarkMemory ([string]$BaseUrl, [string]$ModelName, [string]$
     Write-Info '  models are loaded simultaneously, this is not isolated to just this model.'
 }
 
+function Invoke-ChatCompletionRequest ([string]$BaseUrl, [string]$ModelName, [string]$UserMessage, [int]$MaxTokens = 32) {
+    # Unlike /completion, /v1/chat/completions applies the model's chat template
+    # server-side, so an instruct model actually answers the question instead of
+    # continuing to ramble through/repeat a wall of raw filler text.
+    $body = @{
+        model      = $ModelName
+        messages   = @(@{ role = 'user'; content = $UserMessage })
+        max_tokens = $MaxTokens
+    } | ConvertTo-Json -Compress -Depth 5
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $resp = Invoke-RestMethod -Uri "$BaseUrl/v1/chat/completions" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 300
+        $sw.Stop()
+        $content = $resp.choices[0].message.content
+        return @{ Success = $true; Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 3); Content = $content }
+    } catch {
+        $sw.Stop()
+        return @{ Success = $false; Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 3); Content = $null; Error = $_.Exception.Message }
+    }
+}
+
 function Invoke-BenchmarkContext ([string]$BaseUrl, [string]$ModelName, [string]$ConfigName, [int]$MaxCtx, [string]$ResultsDir) {
     $outFile = Join-Path $ResultsDir "${ConfigName}_context_results.csv"
-    Set-Content -Path $outFile -Encoding UTF8 -Value 'model,context_size,success,time_seconds'
+    Set-Content -Path $outFile -Encoding UTF8 -Value 'model,context_size,success,time_seconds,note'
 
     if (-not $MaxCtx -or $MaxCtx -le 0) {
         Write-Warn "No known configured context size for '$ModelName' -- skipping context benchmark."
@@ -1829,11 +1868,22 @@ function Invoke-BenchmarkContext ([string]$BaseUrl, [string]$ModelName, [string]
         $filler = ('This is a test sentence to fill the context window. ' * [Math]::Max(1, [int]($ctxSize / 8)))
         $prompt = "$filler`nBased on all the text above, what is 2+2? Answer with just the number."
 
-        $r = Invoke-CompletionRequest -BaseUrl $BaseUrl -ModelName $ModelName -Prompt $prompt -NPredict 16
-        $success = if ($r.Success -and $r.Content -match '4') { 'yes' } else { 'no' }
+        $r = Invoke-ChatCompletionRequest -BaseUrl $BaseUrl -ModelName $ModelName -UserMessage $prompt -MaxTokens 32
+        if ($r.Success -and $r.Content -match '4') {
+            $success = 'yes'; $note = ''
+        } elseif ($r.Success) {
+            $success = 'no'; $note = 'responded but did not answer correctly'
+        } else {
+            $success = 'no'; $note = $r.Error
+        }
 
-        Add-Content -Path $outFile -Value "$ModelName,$ctxSize,$success,$($r.Seconds)"
-        Write-Info "  ~$ctxSize tokens: success=$success ($($r.Seconds)s)"
+        Add-Content -Path $outFile -Value "$ModelName,$ctxSize,$success,$($r.Seconds),`"$note`""
+        Write-Info "  ~$ctxSize tokens: success=$success ($($r.Seconds)s)$(if ($note) { " - $note" })"
+
+        if ($success -ne 'yes') {
+            Write-Info "  Stopping context sweep for $ModelName -- larger sizes are unlikely to succeed either."
+            break
+        }
         Start-Sleep -Seconds 3
     }
 
@@ -1902,6 +1952,7 @@ function Invoke-BenchmarkFlow {
             Write-Section "Benchmarking: $modelName"
             $configName = ($modelName -replace '[^A-Za-z0-9_-]', '_')
 
+            Invoke-WarmUp -BaseUrl $baseUrl -ModelName $modelName
             Invoke-BenchmarkSpeed   -BaseUrl $baseUrl -ModelName $modelName -ConfigName $configName -PromptFile $shortQaFile -ResultsDir $resultsDir
             Invoke-BenchmarkMemory  -BaseUrl $baseUrl -ModelName $modelName -ConfigName $configName -ResultsDir $resultsDir
 

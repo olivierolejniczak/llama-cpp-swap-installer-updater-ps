@@ -2300,8 +2300,12 @@ function Invoke-Scan {
 
         $paramsForNew  = $null
         $perModelMode  = $false
+        $autoTunedNew  = $null
 
-        if ($existingNames.Count -gt 0) {
+        Write-Host ''
+        if (Read-Confirm 'Auto-tune new model(s) context/GPU offload based on detected VRAM?') {
+            $autoTunedNew = Get-AutoTunedParamsForModels -Files $addedFiles
+        } elseif ($existingNames.Count -gt 0) {
             # Offer defaults derived from the first existing model
             $firstName     = $existingNames | Select-Object -First 1
             $defaultParams = Parse-CmdString -Cmd $existingCmds[$firstName]
@@ -2345,7 +2349,9 @@ function Invoke-Scan {
             }
             Write-Host ''
 
-            if ($paramsForNew) {
+            if ($autoTunedNew -and $autoTunedNew.ContainsKey($name)) {
+                $p = $autoTunedNew[$name]
+            } elseif ($paramsForNew) {
                 $p = $paramsForNew
             } else {
                 $seedDefaults = if ($hint) { Merge-RecommendationDefaults -Base (Read-Settings).Params -Hint $hint } else { $null }
@@ -2533,7 +2539,7 @@ function Main {
 
     # ---- Scan-only mode ---------------------------------------------------------
     if ($Scan) {
-        Invoke-Scan
+        $null = Invoke-Scan
         Write-Section 'Done'
         Write-Ok 'Model scan complete.'
         Write-Host ''

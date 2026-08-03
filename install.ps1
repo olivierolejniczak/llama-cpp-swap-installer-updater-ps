@@ -30,12 +30,18 @@
     in config.yaml, via llama-swap's running HTTP endpoint. Requires llama-swap to be
     running. Writes CSV results under <script_root>\benchmark-results\. Never touches
     binaries or models.
+.PARAMETER Full
+    Fully unattended: install/update binaries, run the whichllm/llmfit hardware
+    recommendation, download the top pick, and auto-tune per-model context/GPU
+    offload from detected VRAM -- all using detected-hardware defaults, no prompts.
+    Never creates the scheduled update task (run without -Full to opt into that).
 #>
 param(
     [switch]$Reconfigure,
     [switch]$Scan,
     [switch]$Recommend,
-    [switch]$Benchmark
+    [switch]$Benchmark,
+    [switch]$Full
 )
 
 Set-StrictMode -Version Latest
@@ -85,6 +91,26 @@ function Write-Ok   ([string]$Msg) { Write-Host "  [OK] $Msg" -ForegroundColor G
 function Write-Info ([string]$Msg) { Write-Host "  [..] $Msg" -ForegroundColor Gray   }
 function Write-Warn ([string]$Msg) { Write-Host "  [!!] $Msg" -ForegroundColor Yellow }
 function Write-Do   ([string]$Msg) { Write-Host "  [>>] $Msg" -ForegroundColor Cyan   }
+
+# Shadows the built-in Read-Host: in -Full mode, every prompt is answered with an
+# empty response instead of blocking on input. Every call site in this script
+# already treats an empty/whitespace response as "accept the default", so this
+# single shim makes the entire wizard unattended without touching each prompt --
+# except the few call sites (recommendation download selection, the build-type
+# arrow-key menu, the scheduled-task opt-in) that have no safe empty-input default;
+# those are given their own explicit -Full handling instead.
+function Read-Host {
+    [CmdletBinding()]
+    param(
+        [Parameter(Position = 0)][string]$Prompt,
+        [switch]$AsSecureString
+    )
+    if ($Full) {
+        if ($Prompt) { Write-Host "  $Prompt`: (auto)" -ForegroundColor DarkGray }
+        return ''
+    }
+    Microsoft.PowerShell.Utility\Read-Host @PSBoundParameters
+}
 
 function Read-Confirm ([string]$Prompt, [bool]$Default = $true) {
     $hint = if ($Default) { 'Y/n' } else { 'y/N' }
@@ -514,6 +540,11 @@ function Select-Build ($Builds, [string]$CurrentBuild) {
         if ($recommendedIdx -ge 0 -and $CurrentBuild -eq '') {
             $cursor = $recommendedIdx
         }
+    }
+
+    if ($Full) {
+        Write-Info "Auto-selected build: $($labels[$cursor])"
+        return @{ Asset = $Builds[$cursor]; Type = $labels[$cursor] }
     }
 
     Write-Host '  Available llama.cpp Windows builds:' -ForegroundColor Cyan
@@ -1194,26 +1225,34 @@ function Invoke-RecommendationDownload ($Recommendation, [string]$ModelDir) {
     if ($options.Count -eq 0) { return }
 
     Write-Host ''
-    if (-not (Read-Confirm 'Download one of the recommended GGUF models now?' -Default $false)) {
+    if (-not $Full -and -not (Read-Confirm 'Download one of the recommended GGUF models now?' -Default $false)) {
         Write-Info 'Skipping model download.'
         return
     }
 
     Write-Host ''
     Write-Host '  Choose which recommendation to download:' -ForegroundColor Cyan
+    $winnerIdx = -1
     for ($i = 0; $i -lt $options.Count; $i++) {
         $h = $options[$i].Hint
-        $tag = if ($Recommendation.TieBreak -and $Recommendation.TieBreak.WinnerModel -and ($Recommendation.TieBreak.WinnerModel.Name -eq $h.Name)) { '  [tie-break pick]' } else { '' }
+        $isWinner = $Recommendation.TieBreak -and $Recommendation.TieBreak.WinnerModel -and ($Recommendation.TieBreak.WinnerModel.Name -eq $h.Name)
+        if ($isWinner) { $winnerIdx = $i }
+        $tag = if ($isWinner) { '  [tie-break pick]' } else { '' }
         Write-Host "    [$($i + 1)] $($options[$i].Label): $($h.Name) [$($h.Quant)]$tag" -ForegroundColor White
     }
     Write-Host "    [0] Cancel" -ForegroundColor White
     Write-Host ''
 
-    $choiceStr = (Read-Host '  Selection').Trim()
     $choiceIdx = 0
-    if (-not [int]::TryParse($choiceStr, [ref]$choiceIdx) -or $choiceIdx -lt 1 -or $choiceIdx -gt $options.Count) {
-        Write-Info 'Cancelled.'
-        return
+    if ($Full) {
+        $choiceIdx = if ($winnerIdx -ge 0) { $winnerIdx + 1 } else { 1 }
+        Write-Info "Auto-selected: $($options[$choiceIdx - 1].Label)"
+    } else {
+        $choiceStr = (Read-Host '  Selection').Trim()
+        if (-not [int]::TryParse($choiceStr, [ref]$choiceIdx) -or $choiceIdx -lt 1 -or $choiceIdx -gt $options.Count) {
+            Write-Info 'Cancelled.'
+            return
+        }
     }
 
     $hint   = $options[$choiceIdx - 1].Hint
@@ -2389,6 +2428,11 @@ function Invoke-Scan {
 # -------------------------------------------------------------------------------
 
 function Register-UpdateTask {
+    if ($Full) {
+        Write-Info 'Skipping scheduled task setup in -Full mode (run without -Full to opt into it).'
+        return
+    }
+
     $taskName   = 'llama-cpp-swap-updater'
     $scriptPath = Join-Path $ScriptRoot 'install.ps1'
 
@@ -2545,6 +2589,50 @@ function Main {
         Write-Host ''
         Write-Host '  Press Enter to exit...' -NoNewline
 $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+        return
+    }
+
+    # ---- Full automated mode: install/update binaries, recommend, download, auto-tune ----
+    # No prompts anywhere -- every decision point in this script already treats an
+    # empty Read-Host response as "use the default", so the Read-Host shim above
+    # covers most of the wizard; a few call sites with no safe empty-input default
+    # (build-type menu, download selection, scheduled task) have explicit -Full checks.
+    if ($Full) {
+        Write-Section 'Full Automated Setup (-Full)'
+        Write-Info 'No prompts -- using detected hardware for every decision.'
+
+        try {
+            Install-Or-Update-LlamaSwap
+            $installedBuildType = Install-Or-Update-LlamaCpp
+
+            $script:Recommendation = Invoke-RecommendFlow -InstalledBuildType $installedBuildType
+
+            $modelDir = Select-ModelDirectory
+            if ($modelDir) {
+                Save-Settings @{ ModelDir = $modelDir }
+                Invoke-RecommendationDownload -Recommendation $script:Recommendation -ModelDir $modelDir
+            }
+
+            Write-Host ''
+            $configuredModels = Invoke-Scan
+            $matchedNames = @()
+            if ($configuredModels) {
+                $matchedNames = @($configuredModels | Where-Object { Get-RecommendationHintFor -ModelName $_.Name } | ForEach-Object { $_.Name })
+            }
+            Write-RecommendationLog -Recommendation $script:Recommendation -ChosenModelName ($matchedNames -join ', ')
+        }
+        finally {
+            if (Test-Path $DownloadDir) {
+                Get-ChildItem $DownloadDir -Filter '*.zip' -ErrorAction SilentlyContinue |
+                    Remove-Item -Force -ErrorAction SilentlyContinue
+                $remaining = Get-ChildItem $DownloadDir -ErrorAction SilentlyContinue
+                if (-not $remaining) { Remove-Item $DownloadDir -Force -ErrorAction SilentlyContinue }
+            }
+        }
+
+        Write-Section 'Done'
+        Write-Ok 'Full automated install/detect/download/tune complete.'
+        Write-Host ''
         return
     }
 

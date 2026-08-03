@@ -1280,7 +1280,7 @@ function Select-ModelDirectory ([bool]$ForceNew = $false) {
         Write-Host '  Please place your .gguf model files in:' -ForegroundColor Yellow
         Write-Host "    $modelDir" -ForegroundColor White
         Write-Host ''
-        Read-Host '  Press Enter when ready to scan for models'
+        $null = Read-Host '  Press Enter when ready to scan for models'
     } elseif (-not (Test-Path $modelDir)) {
         Write-Warn "Directory not found: $modelDir"
         Write-Info 'Skipping config.yaml and opencode.json.'

@@ -1377,7 +1377,7 @@ function Read-GgufValue ([System.IO.BinaryReader]$Reader, [uint32]$Type) {
             $elemType = $Reader.ReadUInt32()
             $arrLen   = $Reader.ReadUInt64()
             $arr = New-Object System.Collections.Generic.List[object]
-            for ($i = 0UL; $i -lt $arrLen; $i++) { $arr.Add((Read-GgufValue $Reader $elemType)) }
+            for ($i = [uint64]0; $i -lt $arrLen; $i++) { $arr.Add((Read-GgufValue $Reader $elemType)) }
             return $arr
         }
         default { throw "Unknown GGUF value type $Type" }
@@ -1409,7 +1409,7 @@ function Read-GgufMetadata ([string]$Path) {
             $null = $br.ReadUInt64()      # tensor_count
             $kvCount = $br.ReadUInt64()
 
-            for ($i = 0UL; $i -lt $kvCount; $i++) {
+            for ($i = [uint64]0; $i -lt $kvCount; $i++) {
                 $key   = Read-GgufString $br
                 $type  = $br.ReadUInt32()
                 $value = Read-GgufValue $br $type

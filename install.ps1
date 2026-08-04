@@ -2047,7 +2047,7 @@ function Invoke-Scan {
     Set-Content -Path $batFile -Value $batContent -Encoding ASCII -NoNewline
     Write-Ok 'start-llama-swap.bat updated.'
 
-    return $models
+    return ,$models
 }
 
 # -------------------------------------------------------------------------------

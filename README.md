@@ -1,23 +1,33 @@
-# ⚡ llama.cpp + llama-swap Installer / Updater
+# ⚡ llama.cpp + llama-swap Installer / Updater / Auto-Tuner
 
-A PowerShell wizard that downloads, installs, and configures [llama.cpp](https://github.com/ggml-org/llama.cpp) and [llama-swap](https://github.com/mostlygeek/llama-swap) on Windows — and keeps them up to date with a single command.
+A PowerShell script that installs, updates, configures, and auto-tunes [llama.cpp](https://github.com/ggml-org/llama.cpp) and [llama-swap](https://github.com/mostlygeek/llama-swap) on Windows — fully unattended, with a single command.
 
 ---
 
 ## ✨ What it does
 
-**First run** — walks you through a full setup wizard:
+There are no flags or prompts. Every run does the same thing, end to end:
 
-- 📦 Downloads the latest **llama.cpp** and **llama-swap** Windows binaries from GitHub Releases
-- 🔧 Lets you choose a llama.cpp build interactively (AVX2, AVX, Vulkan, CUDA, ...) — if an NVIDIA GPU is detected, the best matching CUDA build is pre-selected automatically
-- 🔍 Scans a folder of your choice for `.gguf` model files
-- 📝 Generates a `config.yaml` for llama-swap with a `llama-server` command for each model
-- 🔗 Generates an `opencode.json` so [opencode](https://opencode.ai) connects to llama-swap automatically
-- 🚀 Creates a `start-llama-swap.bat` launcher
+1. 📦 Installs or updates the latest **llama.cpp** and **llama-swap** Windows binaries from GitHub Releases (auto-picks the best build — CUDA if an NVIDIA GPU is detected, otherwise Vulkan/AVX2/AVX)
+2. 🧠 Asks [whichllm and/or llmfit](#-model-recommendation) for a hardware-appropriate model recommendation
+3. ⬇️ Downloads the recommended model if no models are present yet
+4. 🔍 Scans the model directory and generates `config.yaml` (for llama-swap) and `opencode.json` (for [opencode](https://opencode.ai))
+5. 🎛️ Auto-tunes each model's runtime flags — flash-attn, batch/ubatch size, threads, mmap — with a real `llama-bench` sweep, and writes the winning flags into `config.yaml`
+6. 🕐 Registers a Windows Task Scheduler task so this all happens again daily and at login
+7. 🚀 Writes a `start-llama-swap.bat` launcher
 
-**Subsequent runs** — detects an existing install and silently updates the binaries only. No prompts, safe to schedule as a background task.
+Re-run any time to pick up new models or binary updates. Already-tuned models are skipped (cached by llama.cpp version + model file size) so re-runs are fast.
 
-**`--reconfigure` flag** — forces the full wizard to run again without reinstalling from scratch.
+---
+
+## 🧠 Model recommendation
+
+Model selection is delegated to two external tools, never scored locally in this script:
+
+- **whichllm** — queried in both an ambitious (best-fit) and conservative (full-GPU-offload) mode
+- **llmfit** — used as a cross-check when installed
+
+The pick is logged to `llama-swap\recommendation.log` for every run.
 
 ---
 
@@ -25,10 +35,9 @@ A PowerShell wizard that downloads, installs, and configures [llama.cpp](https:/
 
 - Windows 10 / 11
 - PowerShell 5.1 or later (included with Windows)
-- Internet connection (for downloading binaries from GitHub)
-- `.gguf` model files (if you want to configure llama-swap)
+- Internet connection (for downloading binaries and models)
 
-> For CUDA builds of llama.cpp: an NVIDIA GPU with up-to-date drivers is required. The necessary CUDA runtime DLLs are downloaded automatically alongside the build — no separate CUDA Toolkit installation needed. The installer detects your GPU via `nvidia-smi` and pre-selects the highest CUDA build supported by your driver.
+> For CUDA builds of llama.cpp: an NVIDIA GPU with up-to-date drivers is required. The necessary CUDA runtime DLLs are downloaded automatically alongside the build — no separate CUDA Toolkit installation needed. The installer detects your GPU via `nvidia-smi` and picks the highest CUDA build supported by your driver.
 
 ---
 
@@ -55,47 +64,15 @@ You will be prompted for an install directory (default: `%USERPROFILE%\llama-ins
 
 ---
 
-## 🔄 Updating
+## 🔄 Updating / Re-running
 
-Re-run `install.bat` (or `install.ps1`) at any time. If the installation is already configured, the script runs in **update-only mode** — it checks for new releases of llama.cpp and llama-swap and downloads them if available, then exits silently.
-
----
-
-## ⚙️ Reconfiguring
-
-To redo the full setup wizard (change model directory, rebuild `config.yaml`, etc.):
-
-```bat
-install.bat --reconfigure
-```
-
-Or in PowerShell:
-
-```powershell
-.\install.ps1 -Reconfigure
-```
-
----
-
-## 🔍 Rescanning Models
-
-When you add or remove `.gguf` files, regenerate `config.yaml` and `opencode.json` without touching the binaries:
-
-```bat
-install.bat --scan
-```
-
-Or in PowerShell:
-
-```powershell
-.\install.ps1 -Scan
-```
+Re-run `install.bat` (or `install.ps1`) at any time — it always runs the same full pipeline (step 1-7 above). Binary updates, new models, and auto-tuning are all picked up automatically; nothing is skipped based on flags.
 
 ---
 
 ## 🕐 Automatic Updates
 
-At the end of the setup wizard, you will be offered the option to create a **Windows Task Scheduler** task that runs the updater silently in the background — once daily (at 03:00) and at every login. No administrator rights are required.
+Every run registers a **Windows Task Scheduler** task that re-runs this same pipeline silently in the background — once daily (at 03:00) and at every login. No administrator rights are required.
 
 To remove the task later, open **Task Scheduler** and delete the task named `llama-cpp-swap-updater`, or run:
 
@@ -107,13 +84,13 @@ Unregister-ScheduledTask -TaskName 'llama-cpp-swap-updater' -Confirm:$false
 
 ## 💾 Saved Settings
 
-After the first run, all your choices (install directory, model folder, listen host/port, and all model parameters) are saved to `settings.json` in the install directory. Subsequent runs — including `--reconfigure` and `--scan` — pre-fill every prompt with your previous values so you only need to press Enter to keep them.
+All choices (model directory, listen host/port, model parameters) are saved to `settings.json` in the install directory and reused on every subsequent run.
 
 ---
 
 ## 📁 Directory Layout
 
-After a full install, your chosen directory will look like this:
+After install, your chosen directory will look like this:
 
 ```
 <install dir>\
@@ -123,33 +100,31 @@ After a full install, your chosen directory will look like this:
     start-llama-swap.bat        <- double-click to start llama-swap
     llama.cpp\
         llama-server.exe
+        llama-bench.exe
         (+ other llama.cpp binaries and DLLs)
         .version
     llama-swap\
         llama-swap.exe
         config.yaml
+        recommendation.log      <- whichllm/llmfit pick log
         .version
 ```
-
-`config.yaml` and `opencode.json` are generated during the wizard and can be updated by running with `--reconfigure`.
 
 ---
 
 ## 🤖 llama-swap config.yaml
 
-The wizard scans your model directory for `.gguf` files and builds a `config.yaml` entry for each one, including:
+For each `.gguf` file found in the model directory, `config.yaml` gets a `llama-server` command entry with:
 
-- Context window size
-- GPU offloading (`--gpu-layers 999`)
-- Sampling parameters (temperature, top_p, top_k, min_p, repeat penalty, presence penalty)
-
-You can apply the same parameters to all models at once, or configure each one individually.
+- Context window size and GPU offloading, sized from the model's GGUF metadata and available VRAM
+- Runtime flags (`--flash-attn`, `--batch-size`, `--ubatch-size`, `--threads`, mmap) picked by the `llama-bench` auto-tune sweep
+- Sampling parameters (temperature, top_p, top_k, min_p, repeat penalty, presence penalty) from `settings.json`
 
 ---
 
 ## 🔗 opencode.json
 
-If you use [opencode](https://opencode.ai), the wizard writes an `opencode.json` to `%USERPROFILE%\.config\opencode\opencode.json` that registers llama-swap as an OpenAI-compatible provider, with each model's context and output limits pre-filled.
+If you use [opencode](https://opencode.ai), the script writes an `opencode.json` to `%USERPROFILE%\.config\opencode\opencode.json` that registers llama-swap as an OpenAI-compatible provider, with each model's context and output limits pre-filled.
 
 ---
 

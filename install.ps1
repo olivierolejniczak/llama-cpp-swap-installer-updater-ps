@@ -2243,25 +2243,12 @@ function Invoke-BenchmarkFlow {
         }
     }
 
-    $names = @($configuredModels.Keys | Sort-Object)
+    # Fully unattended: benchmark every configured model, no selection prompt.
+    $selected = @($configuredModels.Keys | Sort-Object)
     Write-Host ''
-    Write-Host '  Models available to benchmark:' -ForegroundColor Cyan
-    for ($i = 0; $i -lt $names.Count; $i++) { Write-Host "    [$($i + 1)] $($names[$i])" -ForegroundColor White }
-    Write-Host "    [A] All models" -ForegroundColor White
+    Write-Host '  Benchmarking all configured models:' -ForegroundColor Cyan
+    foreach ($n in $selected) { Write-Host "    - $n" -ForegroundColor White }
     Write-Host ''
-
-    $choice = (Read-Host '  Selection').Trim()
-    $selected = @(if ($choice -match '^[Aa]$') {
-        $names
-    } else {
-        $idx = 0
-        if ([int]::TryParse($choice, [ref]$idx) -and $idx -ge 1 -and $idx -le $names.Count) { @($names[$idx - 1]) } else { @() }
-    })
-
-    if ($selected.Count -eq 0) {
-        Write-Info 'Nothing selected. Aborting benchmark.'
-        return
-    }
 
     $promptsDir  = Initialize-BenchmarkPrompts
     $shortQaFile = Join-Path $promptsDir 'short_qa.txt'
@@ -2270,11 +2257,10 @@ function Invoke-BenchmarkFlow {
 
     $opencodeModels = Read-OpencodeModels
 
-    Write-Host ''
-    $perfState = $null
-    if (Read-Confirm 'Switch to max performance power mode for the duration of the benchmark (recommended for consistent results)?' -Default $true) {
-        $perfState = Set-MaxPerformanceMode
-    }
+    # Unattended: always switch to max performance mode (recommended default),
+    # no confirmation prompt.
+    Write-Info 'Switching to max performance power mode for the duration of the benchmark...'
+    $perfState = Set-MaxPerformanceMode
 
     try {
         foreach ($modelName in $selected) {

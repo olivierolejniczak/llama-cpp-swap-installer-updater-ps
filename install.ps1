@@ -2055,6 +2055,11 @@ function Invoke-Scan {
 # -------------------------------------------------------------------------------
 
 function Get-LlamaBenchWinner ([string]$BenchExe, [string]$ModelPath, [string[]]$ExtraArgs, [int]$Reps = 2) {
+    # Local-scoped: llama-bench logs backend-load info to stderr, and with the
+    # script-wide $ErrorActionPreference = 'Stop', even a 2>$null-redirected
+    # stderr line is treated as a terminating error before the redirection is
+    # honored. Continue here (reverts on function return) so stderr is truly discarded.
+    $ErrorActionPreference = 'Continue'
     $benchArgs = @('-m', $ModelPath, '-ngl', '999', '-r', $Reps, '-o', 'jsonl', '--progress') + $ExtraArgs
     $json = & $BenchExe @benchArgs 2>$null
     $records = @($json) | Where-Object { $_ -and $_.Trim().StartsWith('{') } | ForEach-Object {
@@ -2139,7 +2144,8 @@ function Invoke-LlamaBenchAutoTune ([System.Collections.Generic.List[hashtable]]
             $threads = if ($p2) { [string]$p2.n_threads } else { [string]$cpuCores }
 
             $p4   = Get-LlamaBenchWinner -BenchExe $benchExe -ModelPath $modelPath -ExtraArgs @('-fa', $fa, '-b', $b, '-ub', $ub, '-t', $threads, '-mmp', '0,1', '-p', '512', '-n', '128')
-            $mmap = if ($p4) { if ($p4.mmap) { '1' } else { '0' } } else { '1' }
+            # llama-bench's jsonl reports mmap usage as load_mode: "mmap" or "none", not a boolean field.
+            $mmap = if ($p4) { if ($p4.load_mode -eq 'mmap') { '1' } else { '0' } } else { '1' }
 
             $flags = @{ CacheKey = $cacheKey; FlashAttn = $fa; Batch = $b; UBatch = $ub; Threads = $threads; Mmap = $mmap }
             $tuned[$m.Name] = $flags

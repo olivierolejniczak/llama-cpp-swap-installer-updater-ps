@@ -2251,12 +2251,12 @@ function Invoke-BenchmarkFlow {
     Write-Host ''
 
     $choice = (Read-Host '  Selection').Trim()
-    $selected = if ($choice -match '^[Aa]$') {
+    $selected = @(if ($choice -match '^[Aa]$') {
         $names
     } else {
         $idx = 0
         if ([int]::TryParse($choice, [ref]$idx) -and $idx -ge 1 -and $idx -le $names.Count) { @($names[$idx - 1]) } else { @() }
-    }
+    })
 
     if ($selected.Count -eq 0) {
         Write-Info 'Nothing selected. Aborting benchmark.'

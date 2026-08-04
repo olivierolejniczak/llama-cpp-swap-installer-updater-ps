@@ -2185,6 +2185,36 @@ function Invoke-BenchmarkContext ([string]$BaseUrl, [string]$ModelName, [string]
     Write-Ok "Context benchmark results: $outFile"
 }
 
+function Start-LlamaSwapForBenchmark ([string]$BaseUrl, [string]$ListenAddr) {
+    # Launches llama-swap directly (bypassing start-llama-swap.bat, since that opens
+    # a visible pause-on-exit console window) so -Benchmark can run unattended when
+    # nothing is currently serving requests. Returns the started process, or $null if
+    # it couldn't be started (missing exe/config, or it never came up).
+    $swapExe    = Join-Path $LlamaSwapDir 'llama-swap.exe'
+    $configPath = Join-Path $LlamaSwapDir 'config.yaml'
+    if (-not (Test-Path $swapExe) -or -not (Test-Path $configPath)) {
+        Write-Warn 'Cannot auto-start llama-swap: llama-swap.exe or config.yaml not found.'
+        return $null
+    }
+
+    Write-Do "Starting llama-swap ($swapExe --listen $ListenAddr)..."
+    $proc = Start-Process -FilePath $swapExe -ArgumentList @('--config', $configPath, '--listen', $ListenAddr) `
+                           -WindowStyle Hidden -PassThru
+
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline) {
+        if (Test-BenchmarkServerUp -BaseUrl $BaseUrl) {
+            Write-Ok 'llama-swap is up.'
+            return $proc
+        }
+        Start-Sleep -Seconds 1
+    }
+
+    Write-Warn 'llama-swap did not come up within 30s.'
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    return $null
+}
+
 function Invoke-BenchmarkFlow {
     Write-Section 'Benchmark (-Benchmark)'
 
@@ -2192,6 +2222,7 @@ function Invoke-BenchmarkFlow {
     $addr   = if ($saved.ListenHost) { $saved.ListenHost } else { 'localhost' }
     $port   = if ($saved.ListenPort) { $saved.ListenPort } else { '8080' }
     $baseUrl = "http://${addr}:${port}"
+    $listenAddr = "${addr}:${port}"
 
     $configuredModels = Read-ConfigModels
     if ($configuredModels.Count -eq 0) {
@@ -2199,12 +2230,16 @@ function Invoke-BenchmarkFlow {
         return
     }
 
+    $startedSwapProc = $null
     Write-Info "Checking llama-swap at $baseUrl ..."
     if (-not (Test-BenchmarkServerUp -BaseUrl $baseUrl)) {
         Write-Warn "llama-swap does not appear to be running at $baseUrl."
-        if (-not (Read-Confirm 'Continue anyway? (requests will likely fail)' -Default $false)) {
-            Write-Info 'Aborting benchmark.'
-            return
+        $startedSwapProc = Start-LlamaSwapForBenchmark -BaseUrl $baseUrl -ListenAddr $listenAddr
+        if (-not $startedSwapProc) {
+            if (-not (Read-Confirm 'Continue anyway? (requests will likely fail)' -Default $false)) {
+                Write-Info 'Aborting benchmark.'
+                return
+            }
         }
     }
 
@@ -2256,6 +2291,10 @@ function Invoke-BenchmarkFlow {
         }
     } finally {
         if ($perfState) { Restore-PerformanceMode -State $perfState }
+        if ($startedSwapProc) {
+            Write-Info 'Stopping the llama-swap instance started for this benchmark run...'
+            Stop-Process -Id $startedSwapProc.Id -Force -ErrorAction SilentlyContinue
+        }
     }
 
     Write-Host ''

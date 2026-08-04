@@ -1389,7 +1389,17 @@ function Read-GgufMetadata ([string]$Path) {
     # architecture hyperparameters needed for VRAM/KV-cache sizing, without
     # depending on llama.cpp's own tooling being installed.
     $result = @{}
-    $fs = [System.IO.File]::OpenRead($Path)
+    $fs = $null
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            $fs = [System.IO.File]::OpenRead($Path)
+            break
+        } catch [System.IO.IOException] {
+            # A just-downloaded file can briefly be locked by AV real-time scanning.
+            if ($attempt -eq 5) { return $result }
+            Start-Sleep -Milliseconds (300 * $attempt)
+        }
+    }
     try {
         $br = New-Object System.IO.BinaryReader($fs)
         $magic = $br.ReadBytes(4)

@@ -1243,9 +1243,23 @@ function Invoke-RecommendationDownload ($Recommendation, [string]$ModelDir) {
     Write-Host "    [0] Cancel" -ForegroundColor White
     Write-Host ''
 
-    $choiceIdx = 0
+    $choiceIdx      = 0
+    $preResolved    = $null
     if ($Full) {
-        $choiceIdx = if ($winnerIdx -ge 0) { $winnerIdx + 1 } else { 1 }
+        if ($winnerIdx -ge 0) {
+            $choiceIdx = $winnerIdx + 1
+        } else {
+            # No tie-break decision (e.g. llmfit was skipped) -- prefer the first
+            # option that actually has a downloadable GGUF mirror instead of
+            # blindly taking the "default" pick, which is often the most
+            # ambitious/low-confidence estimate with no real mirror at all.
+            $resolvableIdx = -1
+            for ($i = 0; $i -lt $options.Count; $i++) {
+                $r = Resolve-RecommendationDownload -Hint $options[$i].Hint
+                if ($r) { $resolvableIdx = $i; $preResolved = $r; break }
+            }
+            $choiceIdx = if ($resolvableIdx -ge 0) { $resolvableIdx + 1 } else { 1 }
+        }
         Write-Info "Auto-selected: $($options[$choiceIdx - 1].Label)"
     } else {
         $choiceStr = (Read-Host '  Selection').Trim()
@@ -1256,7 +1270,7 @@ function Invoke-RecommendationDownload ($Recommendation, [string]$ModelDir) {
     }
 
     $hint   = $options[$choiceIdx - 1].Hint
-    $target = Resolve-RecommendationDownload -Hint $hint
+    $target = if ($preResolved) { $preResolved } else { Resolve-RecommendationDownload -Hint $hint }
     if (-not $target) {
         Write-Warn "Could not resolve a downloadable GGUF source for '$($hint.Name)'. You'll need to find and download it manually."
         return

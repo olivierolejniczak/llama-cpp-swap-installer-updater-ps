@@ -2072,13 +2072,16 @@ function Set-CmdRuntimeFlags ([string]$Cmd, [hashtable]$Flags) {
     # Strips any prior occurrence of these flags, then re-adds them with the
     # llama-bench sweep's winning values, so re-tuning is idempotent.
     $c = $Cmd
+    $c = $c -replace '\s+--flash-attn\s+\S+', ''
     $c = $c -replace '\s+--flash-attn\b', ''
     $c = $c -replace '\s+--batch-size\s+\S+', ''
     $c = $c -replace '\s+--ubatch-size\s+\S+', ''
     $c = $c -replace '\s+--threads\s+\S+', ''
     $c = $c -replace '\s+--no-mmap\b', ''
     $c += " --batch-size $($Flags.Batch) --ubatch-size $($Flags.UBatch) --threads $($Flags.Threads)"
-    if ($Flags.FlashAttn -eq '1') { $c += ' --flash-attn' }
+    # llama-server's --flash-attn takes an explicit on/off/auto value now (older
+    # builds accepted it as a bare boolean switch); always pass one explicitly.
+    $c += if ($Flags.FlashAttn -eq '1') { ' --flash-attn on' } else { ' --flash-attn off' }
     if ($Flags.Mmap -eq '0')      { $c += ' --no-mmap' }
     return $c
 }

@@ -1,48 +1,27 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Installer and updater for llama-swap and llama.cpp on Windows.
+    Installer, updater, and auto-tuner for llama-swap and llama.cpp on Windows.
 .DESCRIPTION
-    Downloads, installs, and optionally configures llama-swap and llama.cpp.
+    Fully unattended, no parameters: every run installs/updates the llama-swap and
+    llama.cpp binaries, asks whichllm/llmfit for a hardware-appropriate model
+    recommendation and downloads it if no models are present yet, scans the model
+    directory for config.yaml/opencode.json, auto-tunes each model's runtime flags
+    (flash-attn, batch/ubatch size, threads, mmap) via a llama-bench sweep, and
+    registers a scheduled task so this keeps happening daily and at login.
 
-    On first run, walks through the full install and configuration wizard.
-    On subsequent runs, detects an existing installation and only checks for
-    binary updates -- no prompts, safe to use as a scheduled update task.
-
-    Use -Reconfigure to force the full wizard to run again (skips binary download/update).
-    Use -Scan to update config.yaml and opencode.json without touching the binaries.
+    Re-run any time to pick up new models or binary updates; already-tuned models
+    are skipped (cached by llama.cpp version + model file size) so re-runs are fast.
 
     Directories created:
       <script_root>\llama-swap\   - llama-swap binary + config
       <script_root>\llama.cpp\    - llama.cpp binaries (+ CUDA runtime if applicable)
-.PARAMETER Reconfigure
-    Force the full configuration wizard even if the installation is already complete.
-.PARAMETER Rescan
-    Re-scan the model directory and regenerate config.yaml and opencode.json without
-    downloading or updating any binaries.
-.PARAMETER Recommend
-    Before the model scan, invoke whichllm and/or llmfit (external tools, installed
-    on request) to recommend a model for this hardware, display the recommendation(s),
-    then run the model scan/config wizard with that recommendation pre-filling
-    GPU-offload defaults for any matching model. Never downloads binaries or models.
-.PARAMETER Benchmark
-    Run speed, memory, and context-length benchmarks against models already configured
-    in config.yaml, via llama-swap's running HTTP endpoint. Requires llama-swap to be
-    running. Writes CSV results under <script_root>\benchmark-results\. Never touches
-    binaries or models.
-.PARAMETER Full
-    Fully unattended: install/update binaries, run the whichllm/llmfit hardware
-    recommendation, download the top pick, and auto-tune per-model context/GPU
-    offload from detected VRAM -- all using detected-hardware defaults, no prompts.
-    Never creates the scheduled update task (run without -Full to opt into that).
 #>
-param(
-    [switch]$Reconfigure,
-    [switch]$Scan,
-    [switch]$Recommend,
-    [switch]$Benchmark,
-    [switch]$Full
-)
+
+# No user-facing switches -- this script always runs the full unattended pipeline.
+# $Full previously gated that behavior; kept as a constant so the pre-existing
+# Read-Host shim and internal helpers below don't need to be touched one by one.
+$Full = $true
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -92,13 +71,12 @@ function Write-Info ([string]$Msg) { Write-Host "  [..] $Msg" -ForegroundColor G
 function Write-Warn ([string]$Msg) { Write-Host "  [!!] $Msg" -ForegroundColor Yellow }
 function Write-Do   ([string]$Msg) { Write-Host "  [>>] $Msg" -ForegroundColor Cyan   }
 
-# Shadows the built-in Read-Host: in -Full mode, every prompt is answered with an
-# empty response instead of blocking on input. Every call site in this script
-# already treats an empty/whitespace response as "accept the default", so this
-# single shim makes the entire wizard unattended without touching each prompt --
-# except the few call sites (recommendation download selection, the build-type
-# arrow-key menu, the scheduled-task opt-in) that have no safe empty-input default;
-# those are given their own explicit -Full handling instead.
+# Shadows the built-in Read-Host: every prompt is answered with an empty response
+# instead of blocking on input. Every call site in this script already treats an
+# empty/whitespace response as "accept the default", so this single shim makes
+# the entire wizard unattended without touching each prompt -- except the few call
+# sites (recommendation download selection, the build-type menu) that have no safe
+# empty-input default; those check $Full explicitly instead.
 function Read-Host {
     [CmdletBinding()]
     param(
@@ -179,10 +157,11 @@ function Get-LatestLlamaCppRelease {
 
 function Read-Settings {
     $defaults = @{
-        ModelDir   = ''
-        ListenHost = 'localhost'
-        ListenPort = '8080'
-        Params     = @{
+        ModelDir     = ''
+        ListenHost   = 'localhost'
+        ListenPort   = '8080'
+        TunedModels  = @{}
+        Params       = @{
             CtxVal = 65536; OutVal = 8192; FullGpu = $true
             Parallel = 1; KvQuant = $true
             TempStr = ''; TopPStr = ''; TopKStr = ''
@@ -208,6 +187,18 @@ function Read-Settings {
             if ($null -ne $p.MinPStr)    { $defaults.Params.MinPStr    = [string]$p.MinPStr }
             if ($null -ne $p.RepPenStr)  { $defaults.Params.RepPenStr  = [string]$p.RepPenStr }
             if ($null -ne $p.PresPenStr) { $defaults.Params.PresPenStr = [string]$p.PresPenStr }
+        }
+        if ($json.TunedModels) {
+            $tuned = @{}
+            foreach ($prop in $json.TunedModels.PSObject.Properties) {
+                $v = $prop.Value
+                $tuned[$prop.Name] = @{
+                    CacheKey = [string]$v.CacheKey; FlashAttn = [string]$v.FlashAttn
+                    Batch    = [string]$v.Batch;     UBatch    = [string]$v.UBatch
+                    Threads  = [string]$v.Threads;   Mmap      = [string]$v.Mmap
+                }
+            }
+            $defaults.TunedModels = $tuned
         }
     } catch { }
     return $defaults
@@ -1668,131 +1659,6 @@ function Write-SwapConfig ([System.Collections.Generic.List[hashtable]]$Models, 
 # llama-swap  config.yaml
 # -------------------------------------------------------------------------------
 
-function New-LlamaSwapConfig ([string]$ModelDir, [bool]$Force = $false) {
-    Write-Section 'llama-swap - config.yaml'
-
-    # Scan model directory for .gguf files
-    $ggufFiles = @(Get-ChildItem -Path $ModelDir -Filter '*.gguf' -Recurse | Where-Object { $_.Name -notlike '*mmproj*' } | Sort-Object FullName)
-
-    if ($ggufFiles.Count -eq 0) {
-        Write-Warn "No .gguf files found in $ModelDir"
-        Write-Info 'Skipping config.yaml and opencode.json.'
-        return $null
-    }
-
-    Write-Do "Found $($ggufFiles.Count) model(s) in $ModelDir"
-    $ggufFiles | ForEach-Object { Write-Info "  $($_.Name)" }
-
-    $configPath = Join-Path $LlamaSwapDir 'config.yaml'
-
-    if (-not $Force -and (Test-Path $configPath)) {
-        Write-Host ''
-        Write-Info "config.yaml already exists: $configPath"
-        if (-not (Read-Confirm 'Overwrite it?')) {
-            Write-Info 'Keeping existing config.yaml.'
-            return $null
-        }
-    }
-
-    # Server address / port
-    Write-Host ''
-    Write-Host '  llama-swap listen address / port' -ForegroundColor Cyan
-    Write-Host '  (This is where clients like opencode will connect.)' -ForegroundColor DarkGray
-    Write-Host ''
-
-    $saved = Read-Settings
-    $addr  = (Read-Host "  Server host [$($saved.ListenHost)]").Trim()
-    if ([string]::IsNullOrEmpty($addr)) { $addr = $saved.ListenHost }
-
-    $port = (Read-Host "  Server port [$($saved.ListenPort)]").Trim()
-    if ([string]::IsNullOrEmpty($port)) { $port = $saved.ListenPort }
-
-    $listenAddr    = "${addr}:${port}"
-    $serverBaseUrl = "http://${addr}:${port}"
-
-    Write-Host ''
-    Write-Host '  Configure each model. Press Enter on optional fields to omit the flag.' -ForegroundColor Cyan
-    Write-Host ''
-
-    $models = [System.Collections.Generic.List[hashtable]]::new()
-    $total  = $ggufFiles.Count
-
-    # Read existing config so per-model defaults can be drawn from config.yaml
-    $existingCmds   = Read-ConfigModels
-    $existingLimits = Read-OpencodeModels
-
-    $sharedParams  = $null
-    $autoTuned     = $null
-    if ($total -gt 1) {
-        Write-Host ''
-        if (Read-Confirm 'Auto-tune per-model context/GPU offload based on detected VRAM?') {
-            $autoTuned = Get-AutoTunedParamsForModels -Files $ggufFiles
-        } elseif (Read-Confirm 'Use the same parameters for all models?') {
-            Write-Host ''
-            Write-Host '  -- Shared parameters (applied to all models) --' -ForegroundColor Yellow
-            Write-Host ''
-            $sharedParams = Read-ModelParams
-            Save-Settings @{ Params = $sharedParams }
-            Write-Host ''
-        }
-    }
-
-    $lastParams = $null
-    $idx = 1
-    foreach ($file in $ggufFiles) {
-        $name = [System.IO.Path]::GetFileNameWithoutExtension($file.Name)
-
-        Write-Host "  -- Model $idx/$total : $name" -ForegroundColor Yellow
-        Write-Host ''
-
-        if ($autoTuned -and $autoTuned.ContainsKey($name)) {
-            $entryParams = $autoTuned[$name]
-        } elseif ($sharedParams) {
-            $entryParams = $sharedParams
-        } else {
-            # Use this model's existing config.yaml values as defaults; fall back to global settings for new models
-            $modelDefaults = $null
-            if ($existingCmds.ContainsKey($name)) {
-                $modelDefaults = Parse-CmdString -Cmd $existingCmds[$name]
-                $modelDefaults.OutVal = if ($existingLimits.ContainsKey($name)) {
-                    $existingLimits[$name].Output
-                } else { (Read-Settings).Params.OutVal }
-            }
-            $entryParams = Read-ModelParams -Defaults $modelDefaults
-            $lastParams  = $entryParams
-        }
-
-        $entry = Build-ModelEntry -Name $name -ModelPath $file.FullName -Params $entryParams
-        $models.Add($entry)
-        Write-Ok "Configured: $name"
-        Write-Info "  cmd: $($entry.Cmd)"
-        Write-Host ''
-        $idx++
-    }
-
-    # In per-model mode, save the last model's params as the rolling global default
-    if ($lastParams) { Save-Settings @{ Params = $lastParams } }
-
-    if (-not (Test-Path $LlamaSwapDir)) {
-        New-Item -ItemType Directory -Path $LlamaSwapDir -Force | Out-Null
-    }
-
-    Write-SwapConfig -Models $models -ConfigPath $configPath
-    Write-Ok "config.yaml written to $configPath"
-
-    Save-Settings @{ ModelDir = $ModelDir; ListenHost = $addr; ListenPort = $port }
-
-    return @{
-        Models        = $models
-        ServerBaseUrl = $serverBaseUrl
-        ListenAddr    = $listenAddr
-    }
-}
-
-# -------------------------------------------------------------------------------
-# opencode  opencode.json
-# -------------------------------------------------------------------------------
-
 function New-OpencodeConfig ([string]$BaseUrl, $Models) {
     Write-Section 'opencode - opencode.json'
 
@@ -1996,297 +1862,6 @@ function Restore-PerformanceMode ($State) {
     }
 }
 
-function Initialize-BenchmarkPrompts {
-    $dir = Join-Path $ScriptRoot 'benchmark-prompts'
-    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-
-    $shortQa = Join-Path $dir 'short_qa.txt'
-    if (-not (Test-Path $shortQa)) {
-        Set-Content -Path $shortQa -Encoding UTF8 -Value @(
-            'What is the capital of France?'
-            'Write a one-sentence summary of what a hash table is.'
-            'List three prime numbers greater than 20.'
-        )
-    }
-
-    $creative = Join-Path $dir 'creative.txt'
-    if (-not (Test-Path $creative)) {
-        Set-Content -Path $creative -Encoding UTF8 -Value @(
-            'Write a short poem about a rainy day in a city.'
-            'Describe a robot discovering a garden for the first time.'
-        )
-    }
-
-    return $dir
-}
-
-function Test-BenchmarkServerUp ([string]$BaseUrl) {
-    # A plain TCP connect, not an HTTP call to a specific path -- llama-swap doesn't
-    # necessarily serve /health without a "model" context, so a 404 there doesn't mean
-    # the server is down. This only confirms something is listening on the port.
-    try {
-        $uri = [Uri]$BaseUrl
-        $client = [System.Net.Sockets.TcpClient]::new()
-        $task = $client.ConnectAsync($uri.Host, $uri.Port)
-        $ok = $task.Wait(5000) -and $client.Connected
-        $client.Close()
-        return $ok
-    } catch {
-        return $false
-    }
-}
-
-function Invoke-WarmUp ([string]$BaseUrl, [string]$ModelName) {
-    # llama-swap loads/swaps the backing llama-server process on the first request to
-    # a model. Send a small throwaway request first so that load/swap time doesn't
-    # contaminate the timed speed/context measurements that follow.
-    Write-Do "Warming up $ModelName (loading/swapping model, not timed)..."
-    $r = Invoke-CompletionRequest -BaseUrl $BaseUrl -ModelName $ModelName -Prompt 'Hello' -NPredict 8
-    if (-not $r.Success) {
-        Write-Warn "  Warm-up request failed: $($r.Error)"
-    }
-}
-
-function Invoke-CompletionRequest ([string]$BaseUrl, [string]$ModelName, [string]$Prompt, [int]$NPredict = 256) {
-    $body = @{ model = $ModelName; prompt = $Prompt; n_predict = $NPredict; stream = $false } | ConvertTo-Json -Compress
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    try {
-        $resp = Invoke-RestMethod -Uri "$BaseUrl/completion" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 300
-        $sw.Stop()
-        $tokens  = if ($resp.timings -and $resp.timings.predicted_n) { [int]$resp.timings.predicted_n } else { 0 }
-        $seconds = if ($resp.timings -and $resp.timings.predicted_ms) { $resp.timings.predicted_ms / 1000.0 } else { $sw.Elapsed.TotalSeconds }
-        $tps     = if ($seconds -gt 0) { [Math]::Round($tokens / $seconds, 2) } else { 0 }
-        return @{ Success = $true; Tokens = $tokens; Seconds = [Math]::Round($seconds, 3); TokPerSec = $tps; Content = $resp.content }
-    } catch {
-        $sw.Stop()
-        return @{ Success = $false; Tokens = 0; Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 3); TokPerSec = 0; Error = $_.Exception.Message }
-    }
-}
-
-function Invoke-BenchmarkSpeed ([string]$BaseUrl, [string]$ModelName, [string]$ConfigName, [string]$PromptFile, [string]$ResultsDir) {
-    $outFile = Join-Path $ResultsDir "${ConfigName}_speed_results.csv"
-    Set-Content -Path $outFile -Encoding UTF8 -Value 'model,prompt_number,tokens,time_seconds,tokens_per_second'
-
-    $promptNumber = 1
-    foreach ($prompt in (Get-Content $PromptFile)) {
-        if ([string]::IsNullOrWhiteSpace($prompt)) { continue }
-        Write-Do "Speed: prompt $promptNumber ($ModelName)..."
-        $r = Invoke-CompletionRequest -BaseUrl $BaseUrl -ModelName $ModelName -Prompt $prompt -NPredict 256
-        if ($r.Success) {
-            Add-Content -Path $outFile -Value "$ModelName,$promptNumber,$($r.Tokens),$($r.Seconds),$($r.TokPerSec)"
-            Write-Info "  $($r.Tokens) tokens in $($r.Seconds)s -> $($r.TokPerSec) tok/s"
-        } else {
-            Add-Content -Path $outFile -Value "$ModelName,$promptNumber,0,$($r.Seconds),0"
-            Write-Warn "  Request failed: $($r.Error)"
-        }
-        $promptNumber++
-        Start-Sleep -Seconds 2   # cooling period between requests
-    }
-    Write-Ok "Speed benchmark results: $outFile"
-}
-
-function Invoke-BenchmarkMemory ([string]$BaseUrl, [string]$ModelName, [string]$ConfigName, [string]$ResultsDir, [int]$DurationSeconds = 15) {
-    $outFile = Join-Path $ResultsDir "${ConfigName}_memory_results.csv"
-    Set-Content -Path $outFile -Encoding UTF8 -Value 'model,sample_number,cpu_percent,ram_mb,vram_mb'
-
-    $hasNvidiaSmi = [bool](Get-Command nvidia-smi -ErrorAction SilentlyContinue)
-
-    # Kick off a long-ish generation in the background so there is sustained load to sample.
-    $job = Start-Job -ScriptBlock {
-        param($url, $model)
-        $body = @{ model = $model; prompt = 'Write a long, detailed essay about the history of computing.'; n_predict = 512; stream = $false } | ConvertTo-Json -Compress
-        try { Invoke-RestMethod -Uri "$url/completion" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 300 } catch { }
-    } -ArgumentList $BaseUrl, $ModelName
-
-    $sample = 1
-    while ($sample -le $DurationSeconds) {
-        Start-Sleep -Seconds 1
-        $procs = @(Get-Process -Name 'llama-server', 'llama-swap' -ErrorAction SilentlyContinue)
-        $ramMb = if ($procs) { [Math]::Round(($procs | Measure-Object -Property WorkingSet64 -Sum).Sum / 1MB, 1) } else { 0 }
-        $cpuPercent = if ($procs) { [Math]::Round((($procs | Measure-Object -Property CPU -Sum).Sum), 1) } else { 0 }
-
-        $vramMb = 'N/A'
-        if ($hasNvidiaSmi) {
-            try {
-                $line = (nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits) | Select-Object -First 1
-                if ($line) { $vramMb = $line.Trim() }
-            } catch { }
-        }
-
-        Add-Content -Path $outFile -Value "$ModelName,$sample,$cpuPercent,$ramMb,$vramMb"
-        $sample++
-    }
-
-    if ($job.State -eq 'Running') { Wait-Job -Job $job -Timeout 60 | Out-Null }
-    Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
-
-    Write-Ok "Memory benchmark results: $outFile"
-    Write-Info '  Note: samples the whole llama-server/llama-swap process tree; if multiple'
-    Write-Info '  models are loaded simultaneously, this is not isolated to just this model.'
-}
-
-function Invoke-ChatCompletionRequest ([string]$BaseUrl, [string]$ModelName, [string]$UserMessage, [int]$MaxTokens = 32) {
-    # Unlike /completion, /v1/chat/completions applies the model's chat template
-    # server-side, so an instruct model actually answers the question instead of
-    # continuing to ramble through/repeat a wall of raw filler text.
-    $body = @{
-        model      = $ModelName
-        messages   = @(@{ role = 'user'; content = $UserMessage })
-        max_tokens = $MaxTokens
-    } | ConvertTo-Json -Compress -Depth 5
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    try {
-        $resp = Invoke-RestMethod -Uri "$BaseUrl/v1/chat/completions" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 300
-        $sw.Stop()
-        $content = $resp.choices[0].message.content
-        return @{ Success = $true; Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 3); Content = $content }
-    } catch {
-        $sw.Stop()
-        return @{ Success = $false; Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 3); Content = $null; Error = $_.Exception.Message }
-    }
-}
-
-function Invoke-BenchmarkContext ([string]$BaseUrl, [string]$ModelName, [string]$ConfigName, [int]$MaxCtx, [string]$ResultsDir) {
-    $outFile = Join-Path $ResultsDir "${ConfigName}_context_results.csv"
-    Set-Content -Path $outFile -Encoding UTF8 -Value 'model,context_size,success,time_seconds,note'
-
-    if (-not $MaxCtx -or $MaxCtx -le 0) {
-        Write-Warn "No known configured context size for '$ModelName' -- skipping context benchmark."
-        return
-    }
-
-    foreach ($fraction in 0.25, 0.5, 0.75, 1.0) {
-        $ctxSize = [int]($MaxCtx * $fraction)
-        if ($ctxSize -lt 64) { continue }
-        Write-Do "Context: testing ~$ctxSize tokens ($ModelName)..."
-
-        $filler = ('This is a test sentence to fill the context window. ' * [Math]::Max(1, [int]($ctxSize / 8)))
-        $prompt = "$filler`nBased on all the text above, what is 2+2? Answer with just the number."
-
-        $r = Invoke-ChatCompletionRequest -BaseUrl $BaseUrl -ModelName $ModelName -UserMessage $prompt -MaxTokens 32
-        if ($r.Success -and $r.Content -match '4') {
-            $success = 'yes'; $note = ''
-        } elseif ($r.Success) {
-            $success = 'no'; $note = 'responded but did not answer correctly'
-        } else {
-            $success = 'no'; $note = $r.Error
-        }
-
-        Add-Content -Path $outFile -Value "$ModelName,$ctxSize,$success,$($r.Seconds),`"$note`""
-        Write-Info "  ~$ctxSize tokens: success=$success ($($r.Seconds)s)$(if ($note) { " - $note" })"
-
-        if ($success -ne 'yes') {
-            Write-Info "  Stopping context sweep for $ModelName -- larger sizes are unlikely to succeed either."
-            break
-        }
-        Start-Sleep -Seconds 3
-    }
-
-    Write-Ok "Context benchmark results: $outFile"
-}
-
-function Start-LlamaSwapForBenchmark ([string]$BaseUrl, [string]$ListenAddr) {
-    # Launches llama-swap directly (bypassing start-llama-swap.bat, since that opens
-    # a visible pause-on-exit console window) so -Benchmark can run unattended when
-    # nothing is currently serving requests. Returns the started process, or $null if
-    # it couldn't be started (missing exe/config, or it never came up).
-    $swapExe    = Join-Path $LlamaSwapDir 'llama-swap.exe'
-    $configPath = Join-Path $LlamaSwapDir 'config.yaml'
-    if (-not (Test-Path $swapExe) -or -not (Test-Path $configPath)) {
-        Write-Warn 'Cannot auto-start llama-swap: llama-swap.exe or config.yaml not found.'
-        return $null
-    }
-
-    Write-Do "Starting llama-swap ($swapExe --listen $ListenAddr)..."
-    $proc = Start-Process -FilePath $swapExe -ArgumentList @('--config', $configPath, '--listen', $ListenAddr) `
-                           -WindowStyle Hidden -PassThru
-
-    $deadline = (Get-Date).AddSeconds(30)
-    while ((Get-Date) -lt $deadline) {
-        if (Test-BenchmarkServerUp -BaseUrl $BaseUrl) {
-            Write-Ok 'llama-swap is up.'
-            return $proc
-        }
-        Start-Sleep -Seconds 1
-    }
-
-    Write-Warn 'llama-swap did not come up within 30s.'
-    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-    return $null
-}
-
-function Invoke-BenchmarkFlow {
-    Write-Section 'Benchmark (-Benchmark)'
-
-    $saved  = Read-Settings
-    $addr   = if ($saved.ListenHost) { $saved.ListenHost } else { 'localhost' }
-    $port   = if ($saved.ListenPort) { $saved.ListenPort } else { '8080' }
-    $baseUrl = "http://${addr}:${port}"
-    $listenAddr = "${addr}:${port}"
-
-    $configuredModels = Read-ConfigModels
-    if ($configuredModels.Count -eq 0) {
-        Write-Warn 'No models found in config.yaml. Run -Scan or the full install wizard first.'
-        return
-    }
-
-    $startedSwapProc = $null
-    Write-Info "Checking llama-swap at $baseUrl ..."
-    if (-not (Test-BenchmarkServerUp -BaseUrl $baseUrl)) {
-        Write-Warn "llama-swap does not appear to be running at $baseUrl."
-        $startedSwapProc = Start-LlamaSwapForBenchmark -BaseUrl $baseUrl -ListenAddr $listenAddr
-        if (-not $startedSwapProc) {
-            if (-not (Read-Confirm 'Continue anyway? (requests will likely fail)' -Default $false)) {
-                Write-Info 'Aborting benchmark.'
-                return
-            }
-        }
-    }
-
-    # Fully unattended: benchmark every configured model, no selection prompt.
-    $selected = @($configuredModels.Keys | Sort-Object)
-    Write-Host ''
-    Write-Host '  Benchmarking all configured models:' -ForegroundColor Cyan
-    foreach ($n in $selected) { Write-Host "    - $n" -ForegroundColor White }
-    Write-Host ''
-
-    $promptsDir  = Initialize-BenchmarkPrompts
-    $shortQaFile = Join-Path $promptsDir 'short_qa.txt'
-    $resultsDir  = Join-Path $ScriptRoot 'benchmark-results'
-    if (-not (Test-Path $resultsDir)) { New-Item -ItemType Directory -Path $resultsDir -Force | Out-Null }
-
-    $opencodeModels = Read-OpencodeModels
-
-    # Unattended: always switch to max performance mode (recommended default),
-    # no confirmation prompt.
-    Write-Info 'Switching to max performance power mode for the duration of the benchmark...'
-    $perfState = Set-MaxPerformanceMode
-
-    try {
-        foreach ($modelName in $selected) {
-            Write-Host ''
-            Write-Section "Benchmarking: $modelName"
-            $configName = ($modelName -replace '[^A-Za-z0-9_-]', '_')
-
-            Invoke-WarmUp -BaseUrl $baseUrl -ModelName $modelName
-            Invoke-BenchmarkSpeed   -BaseUrl $baseUrl -ModelName $modelName -ConfigName $configName -PromptFile $shortQaFile -ResultsDir $resultsDir
-            Invoke-BenchmarkMemory  -BaseUrl $baseUrl -ModelName $modelName -ConfigName $configName -ResultsDir $resultsDir
-
-            $maxCtx = if ($opencodeModels.ContainsKey($modelName)) { $opencodeModels[$modelName].Context } else { 0 }
-            Invoke-BenchmarkContext -BaseUrl $baseUrl -ModelName $modelName -ConfigName $configName -MaxCtx $maxCtx -ResultsDir $resultsDir
-        }
-    } finally {
-        if ($perfState) { Restore-PerformanceMode -State $perfState }
-        if ($startedSwapProc) {
-            Write-Info 'Stopping the llama-swap instance started for this benchmark run...'
-            Stop-Process -Id $startedSwapProc.Id -Force -ErrorAction SilentlyContinue
-        }
-    }
-
-    Write-Host ''
-    Write-Ok "All benchmark results saved under $resultsDir"
-}
-
 function Show-DefaultParams ([hashtable]$Params) {
     Write-Host '  Default parameters (from existing models):' -ForegroundColor Cyan
     Write-Host "    Context window : $($Params.CtxVal)" -ForegroundColor White
@@ -2479,23 +2054,115 @@ function Invoke-Scan {
 # Main
 # -------------------------------------------------------------------------------
 
-function Register-UpdateTask {
-    if ($Full) {
-        Write-Info 'Skipping scheduled task setup in -Full mode (run without -Full to opt into it).'
+function Get-LlamaBenchWinner ([string]$BenchExe, [string]$ModelPath, [string[]]$ExtraArgs, [int]$Reps = 2) {
+    $benchArgs = @('-m', $ModelPath, '-ngl', '999', '-r', $Reps, '-o', 'jsonl', '--progress') + $ExtraArgs
+    $json = & $BenchExe @benchArgs 2>$null
+    $records = @($json) | Where-Object { $_ -and $_.Trim().StartsWith('{') } | ForEach-Object {
+        try { $_ | ConvertFrom-Json } catch { $null }
+    } | Where-Object { $_ }
+    return @($records | Where-Object { [int]$_.n_gen -gt 0 } | Sort-Object avg_ts -Descending | Select-Object -First 1)[0]
+}
+
+function Set-CmdRuntimeFlags ([string]$Cmd, [hashtable]$Flags) {
+    # Strips any prior occurrence of these flags, then re-adds them with the
+    # llama-bench sweep's winning values, so re-tuning is idempotent.
+    $c = $Cmd
+    $c = $c -replace '\s+--flash-attn\b', ''
+    $c = $c -replace '\s+--batch-size\s+\S+', ''
+    $c = $c -replace '\s+--ubatch-size\s+\S+', ''
+    $c = $c -replace '\s+--threads\s+\S+', ''
+    $c = $c -replace '\s+--no-mmap\b', ''
+    $c += " --batch-size $($Flags.Batch) --ubatch-size $($Flags.UBatch) --threads $($Flags.Threads)"
+    if ($Flags.FlashAttn -eq '1') { $c += ' --flash-attn' }
+    if ($Flags.Mmap -eq '0')      { $c += ' --no-mmap' }
+    return $c
+}
+
+function Invoke-LlamaBenchAutoTune ([System.Collections.Generic.List[hashtable]]$Models) {
+    # Ported from ALTICAP_OS_LlamaCppBench_v1_0_0.ps1's phases 1/2/4 (GPU kernels,
+    # threads, mmap) -- runs llama-bench.exe directly against each .gguf (needs
+    # exclusive GPU access, so llama-swap is stopped first) and writes the winning
+    # flags into that model's cmd in config.yaml. KV-cache type and context/GPU-layer
+    # split are left to the existing GGUF-metadata-based auto-tune (Get-TunedModelParams)
+    # since those are capacity decisions, not speed-sweep ones.
+    #
+    # Results are cached in settings.json keyed by llama.cpp version + model file size,
+    # so re-runs (e.g. the daily scheduled task) only re-sweep new/changed models.
+    Write-Section 'Runtime flag auto-tune (llama-bench)'
+
+    $benchExe = Join-Path $LlamaCppDir 'llama-bench.exe'
+    if (-not (Test-Path $benchExe)) {
+        Write-Warn 'llama-bench.exe not found -- skipping runtime-flag auto-tune.'
         return
     }
 
+    $llamaCppVersion = Get-LocalVersion -Dir $LlamaCppDir
+    $tuned = (Read-Settings).TunedModels
+
+    $vramMb  = Get-GpuVramMb
+    $vramGb  = if ($vramMb) { [Math]::Floor($vramMb / 1024) } else { 4 }
+    $bSweep  = if ($vramGb -le 8) { '512,1024' } else { '512,1024,2048' }
+    $ubSweep = '128,256,512'
+
+    $cpu        = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+    $cpuCores   = if ($cpu) { [int]$cpu.NumberOfCores } else { 8 }
+    $cpuLogical = if ($cpu) { [int]$cpu.NumberOfLogicalProcessors } else { 16 }
+    $tSweep     = (@([Math]::Max(2, [int]($cpuCores / 2)), [int]($cpuCores * 3 / 4), $cpuCores,
+                      [Math]::Min($cpuLogical, [int]($cpuCores * 1.5)), $cpuLogical) | Sort-Object -Unique) -join ','
+
+    Stop-Process -Name 'llama-swap' -Force -ErrorAction SilentlyContinue
+
+    $changed   = $false
+    $perfState = Set-MaxPerformanceMode
+    try {
+        foreach ($m in $Models) {
+            $modelPath = $null
+            if ($m.Cmd -match '-m\s+"([^"]+)"') { $modelPath = $Matches[1] }
+            if (-not $modelPath -or -not (Test-Path $modelPath)) { continue }
+
+            $cacheKey = "$llamaCppVersion|$((Get-Item $modelPath).Length)"
+            if ($tuned.ContainsKey($m.Name) -and $tuned[$m.Name].CacheKey -eq $cacheKey) {
+                Write-Info "$($m.Name): already tuned for this llama.cpp build -- reusing cached flags."
+                $m.Cmd = Set-CmdRuntimeFlags -Cmd $m.Cmd -Flags $tuned[$m.Name]
+                continue
+            }
+
+            Write-Do "$($m.Name): running llama-bench sweep (flash-attn/batch/ubatch/threads/mmap)..."
+
+            $p1 = Get-LlamaBenchWinner -BenchExe $benchExe -ModelPath $modelPath -ExtraArgs @('-fa', '0,1', '-b', $bSweep, '-ub', $ubSweep, '-p', '512', '-n', '128')
+            if (-not $p1) { Write-Warn "  $($m.Name): sweep produced no results -- leaving flags unchanged."; continue }
+            $fa = if ($p1.flash_attn) { '1' } else { '0' }
+            $b  = [string]$p1.n_batch
+            $ub = [string]$p1.n_ubatch
+
+            $p2      = Get-LlamaBenchWinner -BenchExe $benchExe -ModelPath $modelPath -ExtraArgs @('-fa', $fa, '-b', $b, '-ub', $ub, '-t', $tSweep, '-p', '512', '-n', '128')
+            $threads = if ($p2) { [string]$p2.n_threads } else { [string]$cpuCores }
+
+            $p4   = Get-LlamaBenchWinner -BenchExe $benchExe -ModelPath $modelPath -ExtraArgs @('-fa', $fa, '-b', $b, '-ub', $ub, '-t', $threads, '-mmp', '0,1', '-p', '512', '-n', '128')
+            $mmap = if ($p4) { if ($p4.mmap) { '1' } else { '0' } } else { '1' }
+
+            $flags = @{ CacheKey = $cacheKey; FlashAttn = $fa; Batch = $b; UBatch = $ub; Threads = $threads; Mmap = $mmap }
+            $tuned[$m.Name] = $flags
+            $changed = $true
+
+            $m.Cmd = Set-CmdRuntimeFlags -Cmd $m.Cmd -Flags $flags
+            Write-Ok "  $($m.Name): flash-attn=$fa batch=$b ubatch=$ub threads=$threads mmap=$mmap"
+        }
+    } finally {
+        Restore-PerformanceMode -State $perfState
+    }
+
+    if ($changed) { Save-Settings @{ TunedModels = $tuned } }
+}
+
+function Register-UpdateTask {
     $taskName   = 'llama-cpp-swap-updater'
     $scriptPath = Join-Path $ScriptRoot 'install.ps1'
 
     $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($existing) {
-        $recreate = Read-Confirm 'A scheduled update task already exists. Recreate it?' -Default $false
-        if (-not $recreate) { return }
-    }
-    else {
-        $create = Read-Confirm 'Create a scheduled task to run the updater silently daily and at login?'
-        if (-not $create) { return }
+        Write-Info "Scheduled task '$taskName' already exists -- leaving it as-is."
+        return
     }
 
     Write-Do 'Registering scheduled task...'
@@ -2581,29 +2248,22 @@ function Main {
     Write-Info "Script root : $ScriptRoot"
     Write-Info "llama-swap  : $LlamaSwapDir"
     Write-Info "llama.cpp   : $LlamaCppDir"
+    Write-Info 'No prompts -- using detected hardware for every decision.'
 
     if (-not (Test-Path $DownloadDir)) {
         New-Item -ItemType Directory -Path $DownloadDir -Force | Out-Null
     }
 
-    $btFile             = Join-Path $LlamaCppDir '.buildtype'
-    $installedBuildType = if (Test-Path $btFile) { (Get-Content $btFile -Raw).Trim() } else { '' }
+    try {
+        Install-Or-Update-LlamaSwap
+        $installedBuildType = Install-Or-Update-LlamaCpp
 
-    # ---- Recommend mode ----------------------------------------------------------
-    # Runs the whichllm/llmfit recommendation, then reuses the same model scan/config
-    # wizard as -Scan (Invoke-Scan) so the model-selection flow itself is not duplicated.
-    # Never touches binaries. A GGUF download is offered but only ever happens after
-    # explicit user confirmation of the exact resolved file -- never automatic/silent.
-    if ($Recommend) {
         $script:Recommendation = Invoke-RecommendFlow -InstalledBuildType $installedBuildType
 
-        $modelDirForDownload = (Read-Settings).ModelDir
-        if (-not $modelDirForDownload -or -not (Test-Path $modelDirForDownload)) {
-            $modelDirForDownload = Select-ModelDirectory
-        }
-        if ($modelDirForDownload) {
-            Save-Settings @{ ModelDir = $modelDirForDownload }
-            Invoke-RecommendationDownload -Recommendation $script:Recommendation -ModelDir $modelDirForDownload
+        $modelDir = Select-ModelDirectory
+        if ($modelDir) {
+            Save-Settings @{ ModelDir = $modelDir }
+            Invoke-RecommendationDownload -Recommendation $script:Recommendation -ModelDir $modelDir
         }
 
         Write-Host ''
@@ -2613,169 +2273,15 @@ function Main {
             $matchedNames = @($configuredModels | Where-Object { Get-RecommendationHintFor -ModelName $_.Name } | ForEach-Object { $_.Name })
         }
         Write-RecommendationLog -Recommendation $script:Recommendation -ChosenModelName ($matchedNames -join ', ')
-        Write-Section 'Done'
-        Write-Ok 'Recommendation and model scan complete.'
-        Write-Host ''
-        Write-Host '  Press Enter to exit...' -NoNewline
-        $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
-        return
-    }
 
-    # ---- Benchmark mode -----------------------------------------------------------
-    # Speed/memory/context CSV benchmarks against the running llama-swap endpoint.
-    # Never touches binaries or models.
-    if ($Benchmark) {
-        Invoke-BenchmarkFlow
-        Write-Section 'Done'
-        Write-Host ''
-        Write-Host '  Press Enter to exit...' -NoNewline
-        $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
-        return
-    }
-
-    # ---- Scan-only mode ---------------------------------------------------------
-    if ($Scan) {
-        $null = Invoke-Scan
-        Write-Section 'Done'
-        Write-Ok 'Model scan complete.'
-        Write-Host ''
-        Write-Host '  Press Enter to exit...' -NoNewline
-$null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
-        return
-    }
-
-    # ---- Full automated mode: install/update binaries, recommend, download, auto-tune ----
-    # No prompts anywhere -- every decision point in this script already treats an
-    # empty Read-Host response as "use the default", so the Read-Host shim above
-    # covers most of the wizard; a few call sites with no safe empty-input default
-    # (build-type menu, download selection, scheduled task) have explicit -Full checks.
-    if ($Full) {
-        Write-Section 'Full Automated Setup (-Full)'
-        Write-Info 'No prompts -- using detected hardware for every decision.'
-
-        try {
-            Install-Or-Update-LlamaSwap
-            $installedBuildType = Install-Or-Update-LlamaCpp
-
-            $script:Recommendation = Invoke-RecommendFlow -InstalledBuildType $installedBuildType
-
-            $modelDir = Select-ModelDirectory
-            if ($modelDir) {
-                Save-Settings @{ ModelDir = $modelDir }
-                Invoke-RecommendationDownload -Recommendation $script:Recommendation -ModelDir $modelDir
-            }
-
-            Write-Host ''
-            $configuredModels = Invoke-Scan
-            $matchedNames = @()
-            if ($configuredModels) {
-                $matchedNames = @($configuredModels | Where-Object { Get-RecommendationHintFor -ModelName $_.Name } | ForEach-Object { $_.Name })
-            }
-            Write-RecommendationLog -Recommendation $script:Recommendation -ChosenModelName ($matchedNames -join ', ')
-        }
-        finally {
-            if (Test-Path $DownloadDir) {
-                Get-ChildItem $DownloadDir -Filter '*.zip' -ErrorAction SilentlyContinue |
-                    Remove-Item -Force -ErrorAction SilentlyContinue
-                $remaining = Get-ChildItem $DownloadDir -ErrorAction SilentlyContinue
-                if (-not $remaining) { Remove-Item $DownloadDir -Force -ErrorAction SilentlyContinue }
-            }
-        }
-
-        Write-Section 'Done'
-        Write-Ok 'Full automated install/detect/download/tune complete.'
-        Write-Host ''
-        return
-    }
-
-    # ---- Update-only mode (skip when --reconfigure) -------------------------
-    $binariesInstalled = ((Get-LocalVersion -Dir $LlamaSwapDir) -ne '') -and
-                         ((Get-LocalVersion -Dir $LlamaCppDir)  -ne '')
-
-    if ($binariesInstalled -and -not $Reconfigure) {
-        Write-Info 'Existing installation detected -- running in update-only mode.'
-        Write-Info 'Run with -Reconfigure to redo the full setup wizard.'
-        Write-Host ''
-        try {
-            Install-Or-Update-LlamaSwap
-            $null = Install-Or-Update-LlamaCpp
-        }
-        finally {
-            if (Test-Path $DownloadDir) {
-                Get-ChildItem $DownloadDir -Filter '*.zip' -ErrorAction SilentlyContinue |
-                    Remove-Item -Force -ErrorAction SilentlyContinue
-                $remaining = Get-ChildItem $DownloadDir -ErrorAction SilentlyContinue
-                if (-not $remaining) { Remove-Item $DownloadDir -Force -ErrorAction SilentlyContinue }
-            }
-        }
-        Write-Section 'Done'
-        Write-Ok 'Update check complete.'
-        Write-Host ''
-        return
-    }
-
-    # ---- Full install / reconfigure mode -------------------------------------
-    if ($Reconfigure) {
-        Write-Info 'Reconfigure flag detected -- skipping binary install, running config wizard only.'
-        Write-Host ''
-    }
-
-    $modelDir  = $null
-    $swapCfg   = $null
-
-    try {
-        # Binary install (skip when --reconfigure)
-        if (-not $Reconfigure) {
-            Install-Or-Update-LlamaSwap
-            $null = Install-Or-Update-LlamaCpp -ForceMenu:$Reconfigure
-        }
-
-        # Config wizard
-        if ($Reconfigure) {
-            # Reconfigure: always prompts for new model directory, skips overwrite confirm
-            $modelDir = Select-ModelDirectory -ForceNew $true
-            if ($modelDir) {
-                $swapCfg = New-LlamaSwapConfig -ModelDir $modelDir -Force $true
-            }
-        } else {
-            # Fresh install: ask whether to configure models
-            if (-not $binariesInstalled) {
-                Write-Host ''
-                $configModels = Read-Confirm 'Set up model location, llama-swap, and opencode?'
-            } else {
-                $configModels = $true
-            }
-            if ($configModels) {
-                # Select model directory (drives config.yaml + opencode.json)
-                $modelDir = Select-ModelDirectory
-
-                # Optional: llama-swap config.yaml (requires a model directory)
-                $swapCfg = $null
-                if ($modelDir) {
-                    $swapCfg = New-LlamaSwapConfig -ModelDir $modelDir
-                }
-
-                # Optional: opencode.json (only if models were configured)
-                if ($swapCfg -and $swapCfg.Models.Count -gt 0) {
-                    New-OpencodeConfig -BaseUrl $swapCfg.ServerBaseUrl -Models $swapCfg.Models
-                }
-
-                # Create start-llama-swap.bat (only on first-ever run)
-                if ($swapCfg) {
-                    $batFile     = Join-Path $ScriptRoot 'start-llama-swap.bat'
-                    if (-not (Test-Path $batFile)) {
-                        $swapExe     = Join-Path $LlamaSwapDir 'llama-swap.exe'
-                        $swapCfgFile = Join-Path $LlamaSwapDir 'config.yaml'
-                        $batContent  = New-StartBatContent -SwapExe $swapExe -ConfigPath $swapCfgFile -ListenAddr $swapCfg.ListenAddr
-                        Set-Content -Path $batFile -Value $batContent -Encoding ASCII -NoNewline
-                        Write-Ok "start-llama-swap.bat written to $batFile"
-                    }
-                }
-            }
+        if ($configuredModels -and $configuredModels.Count -gt 0) {
+            Invoke-LlamaBenchAutoTune -Models $configuredModels
+            $configPath = Join-Path $LlamaSwapDir 'config.yaml'
+            Write-SwapConfig -Models $configuredModels -ConfigPath $configPath
+            Write-Ok 'config.yaml updated with tuned runtime flags.'
         }
     }
     finally {
-        # Clean up any leftover zip files in the download staging area
         if (Test-Path $DownloadDir) {
             Get-ChildItem $DownloadDir -Filter '*.zip' -ErrorAction SilentlyContinue |
                 Remove-Item -Force -ErrorAction SilentlyContinue
@@ -2784,36 +2290,12 @@ $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
         }
     }
 
-    # 8. Optional: scheduled auto-update task
     Write-Host ''
     Register-UpdateTask
 
-    # Summary
-
-    $swapExe     = Join-Path $LlamaSwapDir 'llama-swap.exe'
-    $swapCfgFile = Join-Path $LlamaSwapDir 'config.yaml'
-
-    Write-Ok 'Installation complete.'
+    Write-Section 'Done'
+    Write-Ok 'Install/update/recommend/download/tune complete.'
     Write-Host ''
-
-    if ($swapCfg) {
-        Write-Host '  To start llama-swap, run:' -ForegroundColor DarkGray
-        Write-Host "    start-llama-swap.bat" -ForegroundColor White
-        Write-Host ''
-        Write-Host '  Or manually:' -ForegroundColor DarkGray
-        Write-Host "    `"$swapExe`" --config `"$swapCfgFile`" --listen $($swapCfg.ListenAddr)" -ForegroundColor White
-    }
-    else {
-        Write-Host '  To start llama-swap:' -ForegroundColor DarkGray
-        Write-Host "    `"$swapExe`" --config `"$swapCfgFile`" --listen <host>:<port>" -ForegroundColor White
-    }
-
-    Write-Host ''
-    Write-Host '  llama-swap will listen on the address/port you configured' -ForegroundColor DarkGray
-    Write-Host '  and automatically start/stop llama.cpp backends per request.' -ForegroundColor DarkGray
-    Write-Host ''
-    Write-Host '  Press Enter to exit...' -NoNewline
-$null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
 }
 
 Main

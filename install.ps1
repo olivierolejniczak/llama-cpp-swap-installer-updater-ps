@@ -1388,40 +1388,43 @@ function Read-GgufMetadata ([string]$Path) {
     # Minimal GGUF (v2/v3) metadata-only parser -- just enough to read the
     # architecture hyperparameters needed for VRAM/KV-cache sizing, without
     # depending on llama.cpp's own tooling being installed.
-    $result = @{}
-    $fs = $null
-    for ($attempt = 1; $attempt -le 5; $attempt++) {
+    # A just-downloaded file can briefly be locked or present an inconsistent/still-
+    # flushing view to a new file handle (AV real-time scanning is the common cause
+    # on Windows). Retry the whole open+parse as one unit so either failure mode
+    # -- OpenRead throwing, or a truncated/garbage read causing a parse error --
+    # gets retried, instead of only covering the open step.
+    $maxAttempts = 8
+    $lastError   = $null
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        $result = @{}
+        $fs = $null
         try {
             $fs = [System.IO.File]::OpenRead($Path)
-            break
-        } catch [System.IO.IOException] {
-            # A just-downloaded file can briefly be locked by AV real-time scanning.
-            if ($attempt -eq 5) { return $result }
-            Start-Sleep -Milliseconds (300 * $attempt)
-        }
-    }
-    try {
-        $br = New-Object System.IO.BinaryReader($fs)
-        $magic = $br.ReadBytes(4)
-        if (($magic[0] -ne 0x47) -or ($magic[1] -ne 0x47) -or ($magic[2] -ne 0x55) -or ($magic[3] -ne 0x46)) {
-            return $result
-        }
-        $null = $br.ReadUInt32()      # version
-        $null = $br.ReadUInt64()      # tensor_count
-        $kvCount = $br.ReadUInt64()
+            $br = New-Object System.IO.BinaryReader($fs)
+            $magic = $br.ReadBytes(4)
+            if (($magic[0] -ne 0x47) -or ($magic[1] -ne 0x47) -or ($magic[2] -ne 0x55) -or ($magic[3] -ne 0x46)) {
+                return $result   # not a GGUF file -- no point retrying
+            }
+            $null = $br.ReadUInt32()      # version
+            $null = $br.ReadUInt64()      # tensor_count
+            $kvCount = $br.ReadUInt64()
 
-        for ($i = 0UL; $i -lt $kvCount; $i++) {
-            $key   = Read-GgufString $br
-            $type  = $br.ReadUInt32()
-            $value = Read-GgufValue $br $type
-            $result[$key] = $value
+            for ($i = 0UL; $i -lt $kvCount; $i++) {
+                $key   = Read-GgufString $br
+                $type  = $br.ReadUInt32()
+                $value = Read-GgufValue $br $type
+                $result[$key] = $value
+            }
+            return $result
+        } catch {
+            $lastError = $_.Exception.Message
+        } finally {
+            if ($fs) { $fs.Close() }
         }
-    } catch {
-        return @{}
-    } finally {
-        $fs.Close()
+        if ($attempt -lt $maxAttempts) { Start-Sleep -Milliseconds (500 * $attempt) }
     }
-    return $result
+    Write-Warn "Giving up reading GGUF metadata from '$Path' after $maxAttempts attempts: $lastError"
+    return @{}
 }
 
 function Get-GgufModelInfo ([string]$Path) {

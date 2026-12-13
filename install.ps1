@@ -1801,7 +1801,7 @@ function Read-ExistingListenAddr {
 # -------------------------------------------------------------------------------
 
 function Set-MaxPerformanceMode {
-    # Ported from ALTICAP_lib_config.ps1's shared power-management helper: switches
+    # Ported from a shared power-management helper: switches
     # Windows to the High/Ultimate Performance power plan and sets the NVIDIA driver's
     # "Prefer Maximum Performance" PowerMizer level, so benchmark tok/s numbers aren't
     # skewed by power-saving throttling. Best-effort -- registry changes need admin
@@ -2087,7 +2087,7 @@ function Set-CmdRuntimeFlags ([string]$Cmd, [hashtable]$Flags) {
 }
 
 function Invoke-LlamaBenchAutoTune ([System.Collections.Generic.List[hashtable]]$Models) {
-    # Ported from ALTICAP_OS_LlamaCppBench_v1_0_0.ps1's phases 1/2/4 (GPU kernels,
+    # Ported from an earlier llama.cpp benchmark script's phases 1/2/4 (GPU kernels,
     # threads, mmap) -- runs llama-bench.exe directly against each .gguf (needs
     # exclusive GPU access, so llama-swap is stopped first) and writes the winning
     # flags into that model's cmd in config.yaml. KV-cache type and context/GPU-layer
